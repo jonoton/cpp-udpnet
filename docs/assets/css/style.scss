@@ -1,0 +1,110 @@
+---
+---
+@import "{{ site.theme }}";
+
+/* Custom modern aesthetics — Deep Purple / Electric Violet palette */
+$header-bg-color: #4c1d95; /* Deep Purple */
+$header-bg-color-secondary: #a855f7; /* Electric Violet */
+
+.page-header {
+  background-color: $header-bg-color;
+  background-image: linear-gradient(135deg, $header-bg-color, $header-bg-color-secondary);
+  color: #ffffff;
+  padding: 5rem 2rem;
+  text-align: center;
+  box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1);
+  border-bottom: 4px solid #c4b5fd;
+}
+
+.project-name {
+  font-size: 3.5rem;
+  font-weight: 800;
+  letter-spacing: -0.05em;
+  text-shadow: 0 2px 4px rgba(0,0,0,0.3);
+  color: #ffffff;
+  border-bottom: none;
+}
+
+.project-name a {
+  color: #ffffff !important;
+  text-decoration: none !important;
+}
+
+.project-name a:hover {
+  text-decoration: underline !important;
+}
+
+.project-tagline {
+  font-size: 1.25rem;
+  opacity: 0.9;
+  font-weight: 300;
+  color: #e9d5ff;
+}
+
+.btn {
+  display: inline-block;
+  margin-bottom: 0.5rem;
+  color: rgba(255, 255, 255, 0.85);
+  background-color: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.3);
+  border-style: solid;
+  border-width: 1px;
+  border-radius: 0.5rem;
+  transition: color 0.2s, background-color 0.2s, border-color 0.2s;
+  padding: 0.75rem 1.5rem;
+  font-weight: 500;
+}
+
+.btn:hover {
+  color: rgba(255, 255, 255, 1);
+  background-color: rgba(255, 255, 255, 0.2);
+  border-color: rgba(255, 255, 255, 0.4);
+  text-decoration: none;
+}
+
+.main-content h1,
+.main-content h2,
+.main-content h3,
+.main-content h4,
+.main-content h5,
+.main-content h6 {
+  color: #4c1d95;
+}
+
+.main-content a {
+  color: #7c3aed;
+}
+
+.main-content a:hover {
+  color: #a855f7;
+}
+
+code {
+  padding: 2px 4px;
+  font-family: Consolas, "Liberation Mono", Menlo, Courier, monospace;
+  color: #6d28d9;
+  background-color: #f5f3ff;
+  border-radius: 0.3rem;
+}
+
+pre {
+  padding: 0.8rem;
+  margin-top: 0;
+  margin-bottom: 1rem;
+  font: 1rem Consolas, "Liberation Mono", Menlo, Courier, monospace;
+  color: #f8f8f2;
+  word-wrap: normal;
+  background-color: #1e1b2e;
+  border: solid 1px #4c1d95;
+  border-radius: 0.5rem;
+  box-shadow: 0 2px 4px rgba(76, 29, 149, 0.1);
+}
+
+pre code {
+  color: #e9d5ff;
+  background-color: transparent;
+}
+
+.site-footer {
+  border-top: 2px solid #c4b5fd;
+}
