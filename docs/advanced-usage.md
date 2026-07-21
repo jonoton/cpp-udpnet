@@ -141,5 +141,17 @@ client.SetMaxPacingRate(100 * 1024 * 1024);
 ```
 This configures the `SO_MAX_PACING_RATE` socket option. It is a no-op on non-supported platforms.
 
+### Socket Profiles (`UdpProfile`)
+`UdpSender` supports the `ApplyProfile()` and `GetProfile()` methods, allowing client applications to configure receive/send socket buffers and datagram size limits in one call:
+
+```cpp
+// Apply pre-configured profile
+client.ApplyProfile(cppudpnet::UdpProfile::ReliableLAN());
+
+// Query current settings
+cppudpnet::UdpProfile prof = client.GetProfile();
+```
+
+
 <hr>
 [< Previous: Advanced Usage](./advanced-usage.html) | [🏠 Home](./) | [Next: Performance Metrics >](./performance-metrics.html)

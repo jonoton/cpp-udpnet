@@ -137,6 +137,27 @@ server.SetRecvBufferSize(262144);  // 256 KB
 server.SetSendBufferSize(262144);  // 256 KB
 ```
 
+### Configuration Profiles (`UdpProfile`)
+Instead of tuning buffer sizes and payload parameters individually, you can apply pre-configured performance profiles using `ApplyProfile()` or inspect current parameters using `GetProfile()`:
+
+```cpp
+// Apply high-throughput profile
+server.ApplyProfile(cppudpnet::UdpProfile::HighThroughput());
+
+// Retrieve active profile structure
+cppudpnet::UdpProfile profile = server.GetProfile();
+std::cout << "Recv Buffer: " << profile.socket_recv_buffer_size << " bytes\n"
+          << "Send Buffer: " << profile.socket_send_buffer_size << " bytes\n"
+          << "Max Datagram: " << profile.max_datagram_size << " bytes" << std::endl;
+```
+
+#### Available Factory Presets:
+- `UdpProfile::HighThroughput()` — 32 MB receive & send buffers, 1200 bytes max datagram size. Optimized for high-rate datagram streaming over local networks.
+- `UdpProfile::HighLatency()` — 16 MB receive & send buffers, 1400 bytes max datagram size. Optimized for high bandwidth-delay product links.
+- `UdpProfile::LowBandwidth()` — 512 KB receive & send buffers, 1200 bytes max datagram size. Low memory profile for resource-constrained environments.
+- `UdpProfile::ReliableLAN()` — 4 MB receive & send buffers, 1450 bytes max datagram size. Standard profile for LAN environments.
+
+
 ### Broadcast
 Enables the `SO_BROADCAST` socket option to allow sending and receiving broadcast datagrams.
 

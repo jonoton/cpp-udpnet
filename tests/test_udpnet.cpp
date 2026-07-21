@@ -730,3 +730,95 @@ TEST(ThroughputTrackerTest, MeasureThroughput) {
   sender.Stop();
   listener.Stop();
 }
+
+// ============================================================================
+// UdpProfile Tests
+// ============================================================================
+
+TEST(UdpProfileTest, DefaultValues) {
+  cppudpnet::UdpProfile profile;
+  EXPECT_EQ(profile.socket_recv_buffer_size, 8 * 1024 * 1024);
+  EXPECT_EQ(profile.socket_send_buffer_size, 8 * 1024 * 1024);
+  EXPECT_EQ(profile.max_datagram_size, 1200u);
+}
+
+TEST(UdpProfileTest, FactoryPresets) {
+  auto high_tp = cppudpnet::UdpProfile::HighThroughput();
+  EXPECT_EQ(high_tp.socket_recv_buffer_size, 32 * 1024 * 1024);
+  EXPECT_EQ(high_tp.socket_send_buffer_size, 32 * 1024 * 1024);
+  EXPECT_EQ(high_tp.max_datagram_size, 1200u);
+
+  auto high_lat = cppudpnet::UdpProfile::HighLatency();
+  EXPECT_EQ(high_lat.socket_recv_buffer_size, 16 * 1024 * 1024);
+  EXPECT_EQ(high_lat.socket_send_buffer_size, 16 * 1024 * 1024);
+  EXPECT_EQ(high_lat.max_datagram_size, 1400u);
+
+  auto low_bw = cppudpnet::UdpProfile::LowBandwidth();
+  EXPECT_EQ(low_bw.socket_recv_buffer_size, 512 * 1024);
+  EXPECT_EQ(low_bw.socket_send_buffer_size, 512 * 1024);
+  EXPECT_EQ(low_bw.max_datagram_size, 1200u);
+
+  auto reliable_lan = cppudpnet::UdpProfile::ReliableLAN();
+  EXPECT_EQ(reliable_lan.socket_recv_buffer_size, 4 * 1024 * 1024);
+  EXPECT_EQ(reliable_lan.socket_send_buffer_size, 4 * 1024 * 1024);
+  EXPECT_EQ(reliable_lan.max_datagram_size, 1450u);
+}
+
+TEST(UdpListenerTest, ProfileMethods) {
+  cppudpnet::UdpListener listener(0);
+
+  // Initial GetProfile match (unconfigured defaults: 0 for buffers, 65507 for max datagram)
+  auto profile = listener.GetProfile();
+  EXPECT_EQ(profile.socket_recv_buffer_size, 0);
+  EXPECT_EQ(profile.socket_send_buffer_size, 0);
+  EXPECT_EQ(profile.max_datagram_size, 65507u);
+
+  // Apply preset profile
+  listener.ApplyProfile(cppudpnet::UdpProfile::HighThroughput());
+  auto applied = listener.GetProfile();
+  EXPECT_EQ(applied.socket_recv_buffer_size, 32 * 1024 * 1024);
+  EXPECT_EQ(applied.socket_send_buffer_size, 32 * 1024 * 1024);
+  EXPECT_EQ(applied.max_datagram_size, 1200u);
+
+  // Partial application (0/negative fields ignored)
+  cppudpnet::UdpProfile custom;
+  custom.socket_recv_buffer_size = 0;  // retain 32MB
+  custom.socket_send_buffer_size = 2 * 1024 * 1024;
+  custom.max_datagram_size = 500;
+  listener.ApplyProfile(custom);
+
+  auto partial = listener.GetProfile();
+  EXPECT_EQ(partial.socket_recv_buffer_size, 32 * 1024 * 1024);
+  EXPECT_EQ(partial.socket_send_buffer_size, 2 * 1024 * 1024);
+  EXPECT_EQ(partial.max_datagram_size, 500u);
+}
+
+TEST(UdpSenderTest, ProfileMethods) {
+  cppudpnet::UdpSender sender;
+
+  // Initial GetProfile match (unconfigured defaults: 0 for buffers, 65507 for max datagram)
+  auto profile = sender.GetProfile();
+  EXPECT_EQ(profile.socket_recv_buffer_size, 0);
+  EXPECT_EQ(profile.socket_send_buffer_size, 0);
+  EXPECT_EQ(profile.max_datagram_size, 65507u);
+
+  // Apply preset profile
+  sender.ApplyProfile(cppudpnet::UdpProfile::ReliableLAN());
+  auto applied = sender.GetProfile();
+  EXPECT_EQ(applied.socket_recv_buffer_size, 4 * 1024 * 1024);
+  EXPECT_EQ(applied.socket_send_buffer_size, 4 * 1024 * 1024);
+  EXPECT_EQ(applied.max_datagram_size, 1450u);
+
+  // Partial application
+  cppudpnet::UdpProfile custom;
+  custom.socket_recv_buffer_size = 1 * 1024 * 1024;
+  custom.socket_send_buffer_size = -1;  // retain 4MB
+  custom.max_datagram_size = 0;          // retain 1450
+  sender.ApplyProfile(custom);
+
+  auto partial = sender.GetProfile();
+  EXPECT_EQ(partial.socket_recv_buffer_size, 1 * 1024 * 1024);
+  EXPECT_EQ(partial.socket_send_buffer_size, 4 * 1024 * 1024);
+  EXPECT_EQ(partial.max_datagram_size, 1450u);
+}
+

@@ -79,7 +79,7 @@ using pollfd_t = struct pollfd;
 
 namespace cppudpnet {
 constexpr int VERSION_MAJOR = 1;
-constexpr int VERSION_MINOR = 0;
+constexpr int VERSION_MINOR = 1;
 constexpr int VERSION_PATCH = 0;
 
 /**
@@ -171,6 +171,47 @@ struct PeerAddressHash {
     size_t h1 = std::hash<std::string>{}(addr.ip);
     size_t h2 = std::hash<uint16_t>{}(addr.port);
     return h1 ^ (h2 << 1);
+  }
+};
+
+/**
+ * @brief Configuration profile for UDP socket buffers and transport options.
+ */
+struct UdpProfile {
+  int socket_recv_buffer_size = 8 * 1024 * 1024;  // SO_RCVBUF (default 8 MB)
+  int socket_send_buffer_size = 8 * 1024 * 1024;  // SO_SNDBUF (default 8 MB)
+  size_t max_datagram_size = 1200;                // Max payload size
+
+  static UdpProfile HighThroughput() {
+    UdpProfile p;
+    p.socket_recv_buffer_size = 32 * 1024 * 1024;
+    p.socket_send_buffer_size = 32 * 1024 * 1024;
+    p.max_datagram_size = 1200;
+    return p;
+  }
+
+  static UdpProfile HighLatency() {
+    UdpProfile p;
+    p.socket_recv_buffer_size = 16 * 1024 * 1024;
+    p.socket_send_buffer_size = 16 * 1024 * 1024;
+    p.max_datagram_size = 1400;
+    return p;
+  }
+
+  static UdpProfile LowBandwidth() {
+    UdpProfile p;
+    p.socket_recv_buffer_size = 512 * 1024;
+    p.socket_send_buffer_size = 512 * 1024;
+    p.max_datagram_size = 1200;
+    return p;
+  }
+
+  static UdpProfile ReliableLAN() {
+    UdpProfile p;
+    p.socket_recv_buffer_size = 4 * 1024 * 1024;
+    p.socket_send_buffer_size = 4 * 1024 * 1024;
+    p.max_datagram_size = 1450;
+    return p;
   }
 };
 
@@ -1050,6 +1091,34 @@ class UdpListener {
   void SetSendBufferSize(size_t size) { send_buf_size_ = size; }
 
   /**
+   * @brief Applies a UdpProfile configuration.
+   * @param profile The UdpProfile to apply.
+   */
+  void ApplyProfile(const UdpProfile &profile) {
+    if (profile.socket_recv_buffer_size > 0) {
+      SetRecvBufferSize(profile.socket_recv_buffer_size);
+    }
+    if (profile.socket_send_buffer_size > 0) {
+      SetSendBufferSize(profile.socket_send_buffer_size);
+    }
+    if (profile.max_datagram_size > 0) {
+      SetMaxDatagramSize(profile.max_datagram_size);
+    }
+  }
+
+  /**
+   * @brief Retrieves current socket profile configuration.
+   * @return A UdpProfile structure.
+   */
+  UdpProfile GetProfile() const {
+    UdpProfile profile;
+    profile.socket_recv_buffer_size = static_cast<int>(recv_buf_size_);
+    profile.socket_send_buffer_size = static_cast<int>(send_buf_size_);
+    profile.max_datagram_size = max_datagram_size_;
+    return profile;
+  }
+
+  /**
    * @brief Enables or disables SO_BROADCAST on the socket.
    * @param enabled Whether to enable broadcast.
    */
@@ -1684,6 +1753,34 @@ class UdpSender {
    * @param size The send buffer size in bytes.
    */
   void SetSendBufferSize(size_t size) { send_buf_size_ = size; }
+
+  /**
+   * @brief Applies a UdpProfile configuration.
+   * @param profile The UdpProfile to apply.
+   */
+  void ApplyProfile(const UdpProfile &profile) {
+    if (profile.socket_recv_buffer_size > 0) {
+      SetRecvBufferSize(profile.socket_recv_buffer_size);
+    }
+    if (profile.socket_send_buffer_size > 0) {
+      SetSendBufferSize(profile.socket_send_buffer_size);
+    }
+    if (profile.max_datagram_size > 0) {
+      SetMaxDatagramSize(profile.max_datagram_size);
+    }
+  }
+
+  /**
+   * @brief Retrieves current socket profile configuration.
+   * @return A UdpProfile structure.
+   */
+  UdpProfile GetProfile() const {
+    UdpProfile profile;
+    profile.socket_recv_buffer_size = static_cast<int>(recv_buf_size_);
+    profile.socket_send_buffer_size = static_cast<int>(send_buf_size_);
+    profile.max_datagram_size = max_datagram_size_;
+    return profile;
+  }
 
   /**
    * @brief Enables or disables SO_BROADCAST on the socket.
