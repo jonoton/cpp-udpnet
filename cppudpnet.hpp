@@ -79,7 +79,7 @@ using pollfd_t = struct pollfd;
 
 namespace cppudpnet {
 constexpr int VERSION_MAJOR = 1;
-constexpr int VERSION_MINOR = 1;
+constexpr int VERSION_MINOR = 2;
 constexpr int VERSION_PATCH = 0;
 
 /**
@@ -836,19 +836,23 @@ class UdpListener {
 
     running_.store(true);
 
-    // Initialize worker pool
-    worker_pool_ = std::make_unique<cppasyncworker::WorkerPool>(
-        worker_threads_, 0, [this](const std::exception_ptr &ex) {
-          try {
-            if (ex) {
-              std::rethrow_exception(ex);
+    // Initialize session-affinity worker pools
+    size_t num_pools = std::max<size_t>(1, worker_threads_);
+    worker_pools_.reserve(num_pools);
+    for (size_t i = 0; i < num_pools; ++i) {
+      worker_pools_.push_back(std::make_unique<cppasyncworker::WorkerPool>(
+          1, 0, [this](const std::exception_ptr &ex) {
+            try {
+              if (ex) {
+                std::rethrow_exception(ex);
+              }
+            } catch (const std::exception &std_ex) {
+              ReportError(0, std_ex.what());
+            } catch (...) {
+              ReportError(0, "Unknown exception in worker thread");
             }
-          } catch (const std::exception &std_ex) {
-            ReportError(0, std_ex.what());
-          } catch (...) {
-            ReportError(0, "Unknown exception in worker thread");
-          }
-        });
+          }));
+    }
 
     poll_thread_ = std::thread([this]() { PollLoop(); });
 
@@ -873,9 +877,7 @@ class UdpListener {
       poll_thread_.join();
     }
 
-    if (worker_pool_) {
-      worker_pool_.reset();
-    }
+    worker_pools_.clear();
 
     // Publish disconnect events for all tracked peers
     {
@@ -1203,12 +1205,15 @@ class UdpListener {
           std::vector<uint8_t> data(recv_buffer.begin(),
                                     recv_buffer.begin() + bytes_read);
 
-          (void)worker_pool_->Enqueue(
-              [this, src_addr, data = std::move(data)]() {
-                PeerAddress peer = internal::SockAddrToPeerAddress(
-                    reinterpret_cast<const sockaddr *>(&src_addr));
-                uint64_t session_id = TrackPeer(peer);
+          PeerAddress peer = internal::SockAddrToPeerAddress(
+              reinterpret_cast<const sockaddr *>(&src_addr));
+          uint64_t session_id = TrackPeer(peer);
 
+          size_t pool_idx =
+              std::hash<uint64_t>{}(session_id) % worker_pools_.size();
+
+          (void)worker_pools_[pool_idx]->Enqueue(
+              [this, session_id, peer, data = std::move(data)]() {
                 DataHandler handler;
                 {
                   std::shared_lock<std::shared_mutex> lock(handler_mutex_);
@@ -1382,7 +1387,7 @@ class UdpListener {
 
   std::thread poll_thread_;
   internal::WakeUpChannel wakeup_;
-  std::unique_ptr<cppasyncworker::WorkerPool> worker_pool_;
+  std::vector<std::unique_ptr<cppasyncworker::WorkerPool>> worker_pools_;
   cpppubsub::PubSub broker_;
 
   mutable std::mutex peers_mutex_;
