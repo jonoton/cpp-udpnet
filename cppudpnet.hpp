@@ -79,7 +79,7 @@ using pollfd_t = struct pollfd;
 
 namespace cppudpnet {
 constexpr int VERSION_MAJOR = 1;
-constexpr int VERSION_MINOR = 2;
+constexpr int VERSION_MINOR = 3;
 constexpr int VERSION_PATCH = 0;
 
 /**
@@ -290,6 +290,10 @@ inline PeerAddress SockAddrToPeerAddress(const sockaddr *addr) {
     char ip_str[INET6_ADDRSTRLEN] = {0};
     if (inet_ntop(AF_INET6, &(addr_in6->sin6_addr), ip_str, sizeof(ip_str))) {
       peer.ip = ip_str;
+      // Strip IPv4-mapped IPv6 prefix if present
+      if (peer.ip.rfind("::ffff:", 0) == 0) {
+        peer.ip = peer.ip.substr(7);
+      }
     }
     peer.port = ntohs(addr_in6->sin6_port);
   }
@@ -751,79 +755,154 @@ class UdpListener {
     internal::EnsureWinsockInitialized();
 #endif
 
-    auto resolved = internal::ResolveAddress(bind_address_, port_);
-    socket_ = internal::CreateUdpSocket(resolved.family);
-    socket_family_ = resolved.family;
-    internal::SetReuseAddr(socket_);
+    bool bound = false;
+    int err = 0;
+    internal::ResolvedAddress resolved;
 
-    if (broadcast_enabled_) {
-      int opt = 1;
-      setsockopt(socket_, SOL_SOCKET, SO_BROADCAST,
-                 reinterpret_cast<const char *>(&opt), sizeof(opt));
-    }
+    if (bind_address_ == "0.0.0.0" || bind_address_.empty()) {
+      try {
+        resolved = internal::ResolveAddress("::", port_);
+        socket_ = internal::CreateUdpSocket(resolved.family);
+        socket_family_ = resolved.family;
+        internal::SetReuseAddr(socket_);
 
-    if (recv_buf_size_ > 0) {
-      int size = static_cast<int>(recv_buf_size_);
-      setsockopt(socket_, SOL_SOCKET, SO_RCVBUF,
-                 reinterpret_cast<const char *>(&size), sizeof(size));
-    }
+        int opt = 0;  // Allow dual-stack (IPv4 + IPv6)
+        setsockopt(socket_, IPPROTO_IPV6, IPV6_V6ONLY,
+                   reinterpret_cast<const char *>(&opt), sizeof(opt));
 
-    if (send_buf_size_ > 0) {
-      int size = static_cast<int>(send_buf_size_);
-      setsockopt(socket_, SOL_SOCKET, SO_SNDBUF,
-                 reinterpret_cast<const char *>(&size), sizeof(size));
-    }
+        if (broadcast_enabled_) {
+          int broadcast_opt = 1;
+          setsockopt(socket_, SOL_SOCKET, SO_BROADCAST,
+                     reinterpret_cast<const char *>(&broadcast_opt),
+                     sizeof(broadcast_opt));
+        }
 
-    if (resolved.family == AF_INET6) {
-      int opt = 0;  // Allow dual-stack (IPv4 + IPv6)
-      setsockopt(socket_, IPPROTO_IPV6, IPV6_V6ONLY,
-                 reinterpret_cast<const char *>(&opt), sizeof(opt));
-    }
+        if (recv_buf_size_ > 0) {
+          int size = static_cast<int>(recv_buf_size_);
+          setsockopt(socket_, SOL_SOCKET, SO_RCVBUF,
+                     reinterpret_cast<const char *>(&size), sizeof(size));
+        }
 
-    if (dont_fragment_) {
+        if (send_buf_size_ > 0) {
+          int size = static_cast<int>(send_buf_size_);
+          setsockopt(socket_, SOL_SOCKET, SO_SNDBUF,
+                     reinterpret_cast<const char *>(&size), sizeof(size));
+        }
+
+        if (dont_fragment_) {
 #ifdef _WIN32
-      if (socket_family_ == AF_INET) {
-        DWORD opt = 1;
-        setsockopt(socket_, IPPROTO_IP, IP_DONTFRAGMENT,
-                   reinterpret_cast<const char *>(&opt), sizeof(opt));
-      } else if (socket_family_ == AF_INET6) {
-        DWORD opt = 1;
-        setsockopt(socket_, IPPROTO_IPV6, IPV6_DONTFRAG,
-                   reinterpret_cast<const char *>(&opt), sizeof(opt));
-      }
+          DWORD dont_frag_opt = 1;
+          setsockopt(socket_, IPPROTO_IPV6, IPV6_DONTFRAG,
+                     reinterpret_cast<const char *>(&dont_frag_opt),
+                     sizeof(dont_frag_opt));
 #else
-      if (socket_family_ == AF_INET) {
-#ifdef IP_MTU_DISCOVER
-        int opt = IP_PMTUDISC_DO;
-        setsockopt(socket_, IPPROTO_IP, IP_MTU_DISCOVER,
-                   reinterpret_cast<const char *>(&opt), sizeof(opt));
-#endif
-      } else if (socket_family_ == AF_INET6) {
 #ifdef IPV6_MTU_DISCOVER
-        int opt = IPV6_PMTUDISC_DO;
-        setsockopt(socket_, IPPROTO_IPV6, IPV6_MTU_DISCOVER,
-                   reinterpret_cast<const char *>(&opt), sizeof(opt));
+          int dont_frag_opt = IPV6_PMTUDISC_DO;
+          setsockopt(socket_, IPPROTO_IPV6, IPV6_MTU_DISCOVER,
+                     reinterpret_cast<const char *>(&dont_frag_opt),
+                     sizeof(dont_frag_opt));
 #endif
-      }
 #endif
-    }
+        }
 
 #ifdef SO_MAX_PACING_RATE
-    if (max_pacing_rate_ > 0) {
-      uint32_t opt = max_pacing_rate_;
-      setsockopt(socket_, SOL_SOCKET, SO_MAX_PACING_RATE,
-                 reinterpret_cast<const char *>(&opt), sizeof(opt));
-    }
+        if (max_pacing_rate_ > 0) {
+          uint32_t pacing_opt = max_pacing_rate_;
+          setsockopt(socket_, SOL_SOCKET, SO_MAX_PACING_RATE,
+                     reinterpret_cast<const char *>(&pacing_opt),
+                     sizeof(pacing_opt));
+        }
 #endif
 
-    if (bind(socket_, reinterpret_cast<const sockaddr *>(&resolved.addr),
-             resolved.addr_len) < 0) {
-      int err = GetLastSocketError();
-      CLOSE_SOCKET(socket_);
-      socket_ = INVALID_SOCKET;
-      throw std::system_error(
-          err, std::system_category(),
-          "Failed to bind UDP socket on port " + std::to_string(port_));
+        if (bind(socket_, reinterpret_cast<const sockaddr *>(&resolved.addr),
+                 resolved.addr_len) == 0) {
+          bound = true;
+        } else {
+          err = GetLastSocketError();
+          CLOSE_SOCKET(socket_);
+          socket_ = INVALID_SOCKET;
+        }
+      } catch (...) {
+        // Fall back to IPv4
+      }
+    }
+
+    if (!bound) {
+      resolved = internal::ResolveAddress(
+          bind_address_.empty() ? "0.0.0.0" : bind_address_, port_);
+      socket_ = internal::CreateUdpSocket(resolved.family);
+      socket_family_ = resolved.family;
+      internal::SetReuseAddr(socket_);
+
+      if (broadcast_enabled_) {
+        int opt = 1;
+        setsockopt(socket_, SOL_SOCKET, SO_BROADCAST,
+                   reinterpret_cast<const char *>(&opt), sizeof(opt));
+      }
+
+      if (recv_buf_size_ > 0) {
+        int size = static_cast<int>(recv_buf_size_);
+        setsockopt(socket_, SOL_SOCKET, SO_RCVBUF,
+                   reinterpret_cast<const char *>(&size), sizeof(size));
+      }
+
+      if (send_buf_size_ > 0) {
+        int size = static_cast<int>(send_buf_size_);
+        setsockopt(socket_, SOL_SOCKET, SO_SNDBUF,
+                   reinterpret_cast<const char *>(&size), sizeof(size));
+      }
+
+      if (resolved.family == AF_INET6) {
+        int opt = 0;  // Allow dual-stack (IPv4 + IPv6)
+        setsockopt(socket_, IPPROTO_IPV6, IPV6_V6ONLY,
+                   reinterpret_cast<const char *>(&opt), sizeof(opt));
+      }
+
+      if (dont_fragment_) {
+#ifdef _WIN32
+        if (socket_family_ == AF_INET) {
+          DWORD opt = 1;
+          setsockopt(socket_, IPPROTO_IP, IP_DONTFRAGMENT,
+                     reinterpret_cast<const char *>(&opt), sizeof(opt));
+        } else if (socket_family_ == AF_INET6) {
+          DWORD opt = 1;
+          setsockopt(socket_, IPPROTO_IPV6, IPV6_DONTFRAG,
+                     reinterpret_cast<const char *>(&opt), sizeof(opt));
+        }
+#else
+        if (socket_family_ == AF_INET) {
+#ifdef IP_MTU_DISCOVER
+          int opt = IP_PMTUDISC_DO;
+          setsockopt(socket_, IPPROTO_IP, IP_MTU_DISCOVER,
+                     reinterpret_cast<const char *>(&opt), sizeof(opt));
+#endif
+        } else if (socket_family_ == AF_INET6) {
+#ifdef IPV6_MTU_DISCOVER
+          int opt = IPV6_PMTUDISC_DO;
+          setsockopt(socket_, IPPROTO_IPV6, IPV6_MTU_DISCOVER,
+                     reinterpret_cast<const char *>(&opt), sizeof(opt));
+#endif
+        }
+#endif
+      }
+
+#ifdef SO_MAX_PACING_RATE
+      if (max_pacing_rate_ > 0) {
+        uint32_t opt = max_pacing_rate_;
+        setsockopt(socket_, SOL_SOCKET, SO_MAX_PACING_RATE,
+                   reinterpret_cast<const char *>(&opt), sizeof(opt));
+      }
+#endif
+
+      if (bind(socket_, reinterpret_cast<const sockaddr *>(&resolved.addr),
+               resolved.addr_len) < 0) {
+        err = GetLastSocketError();
+        CLOSE_SOCKET(socket_);
+        socket_ = INVALID_SOCKET;
+        throw std::system_error(
+            err, std::system_category(),
+            "Failed to bind UDP socket on port " + std::to_string(port_));
+      }
     }
 
     internal::SetSocketNonBlocking(socket_);
