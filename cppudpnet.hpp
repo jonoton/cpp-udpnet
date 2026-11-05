@@ -1,3 +1,8 @@
+// cpp-udpnet - A fast, cross-platform, and asynchronous C++17 library for UDP networking
+// https://github.com/jonoton/cpp-udpnet
+// Copyright (c) 2026 cpp-udpnet
+// Licensed under the MIT License. SPDX-License-Identifier: MIT
+
 #pragma once
 
 #include <algorithm>
@@ -79,7 +84,7 @@ using pollfd_t = struct pollfd;
 
 namespace cppudpnet {
 constexpr int VERSION_MAJOR = 1;
-constexpr int VERSION_MINOR = 3;
+constexpr int VERSION_MINOR = 4;
 constexpr int VERSION_PATCH = 0;
 
 /**
