@@ -12,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -660,26 +661,105 @@ inline ssize_t PerformSendTo(socket_t fd, int socket_family,
 
 class AddressResolverCache {
  public:
+  explicit AddressResolverCache(
+      size_t max_size = 1024,
+      std::chrono::milliseconds ttl = std::chrono::seconds(60))
+      : max_size_(max_size), ttl_(ttl) {}
+
+  void SetMaxSize(size_t max_size) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    max_size_ = max_size;
+    EvictLocked();
+  }
+
+  size_t GetMaxSize() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return max_size_;
+  }
+
+  void SetTtl(std::chrono::milliseconds ttl) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    ttl_ = ttl;
+  }
+
+  std::chrono::milliseconds GetTtl() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return ttl_;
+  }
+
+  void Clear() {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    cache_.clear();
+    order_.clear();
+  }
+
+  size_t Size() const {
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    return cache_.size();
+  }
+
   ResolvedAddress Resolve(const std::string &host, uint16_t port) {
     PeerAddress addr{host, port};
+    auto now = std::chrono::steady_clock::now();
     {
       std::shared_lock<std::shared_mutex> lock(mutex_);
       auto it = cache_.find(addr);
-      if (it != cache_.end()) {
-        return it->second;
+      if (it != cache_.end() && now < it->second.expiry) {
+        return it->second.resolved;
       }
     }
 
     ResolvedAddress resolved = ResolveAddress(host, port);
 
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    cache_[addr] = resolved;
+    now = std::chrono::steady_clock::now();
+    auto it = cache_.find(addr);
+    if (it != cache_.end()) {
+      it->second.resolved = resolved;
+      it->second.expiry = now + ttl_;
+      order_.splice(order_.end(), order_, it->second.order_it);
+      return resolved;
+    }
+
+    if (max_size_ > 0 && cache_.size() >= max_size_) {
+      EvictLocked();
+    }
+
+    order_.push_back(addr);
+    auto list_it = std::prev(order_.end());
+    cache_[addr] = CacheEntry{resolved, now + ttl_, list_it};
     return resolved;
   }
 
  private:
-  std::shared_mutex mutex_;
-  std::unordered_map<PeerAddress, ResolvedAddress, PeerAddressHash> cache_;
+  struct CacheEntry {
+    ResolvedAddress resolved;
+    std::chrono::steady_clock::time_point expiry;
+    std::list<PeerAddress>::iterator order_it;
+  };
+
+  void EvictLocked() {
+    auto now = std::chrono::steady_clock::now();
+    for (auto it = cache_.begin(); it != cache_.end();) {
+      if (now >= it->second.expiry) {
+        order_.erase(it->second.order_it);
+        it = cache_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    while (max_size_ > 0 && cache_.size() >= max_size_ && !order_.empty()) {
+      auto oldest = order_.front();
+      order_.pop_front();
+      cache_.erase(oldest);
+    }
+  }
+
+  mutable std::shared_mutex mutex_;
+  size_t max_size_;
+  std::chrono::milliseconds ttl_;
+  std::list<PeerAddress> order_;
+  std::unordered_map<PeerAddress, CacheEntry, PeerAddressHash> cache_;
 };
 
 }  // namespace internal

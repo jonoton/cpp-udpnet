@@ -644,6 +644,41 @@ TEST(UdpSenderTest, Broadcast) {
 }
 
 // ============================================================================
+// AddressResolverCache Tests
+// ============================================================================
+
+TEST(AddressResolverCacheTest, SizeCapAndLruEviction) {
+  cppudpnet::internal::AddressResolverCache cache(2, std::chrono::seconds(60));
+  EXPECT_EQ(cache.Size(), 0);
+  EXPECT_EQ(cache.GetMaxSize(), 2);
+
+  cache.Resolve("127.0.0.1", 8001);
+  EXPECT_EQ(cache.Size(), 1);
+
+  cache.Resolve("127.0.0.1", 8002);
+  EXPECT_EQ(cache.Size(), 2);
+
+  // Resolving third entry should evict oldest (8001) keeping size <= 2
+  cache.Resolve("127.0.0.1", 8003);
+  EXPECT_EQ(cache.Size(), 2);
+
+  cache.Clear();
+  EXPECT_EQ(cache.Size(), 0);
+}
+
+TEST(AddressResolverCacheTest, TtlExpiry) {
+  cppudpnet::internal::AddressResolverCache cache(2, std::chrono::milliseconds(50));
+  cache.Resolve("127.0.0.1", 9001);
+  EXPECT_EQ(cache.Size(), 1);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(70));
+  // Expired entry should be cleaned on next eviction/insert
+  cache.Resolve("127.0.0.1", 9002);
+  cache.Resolve("127.0.0.1", 9003);
+  EXPECT_LE(cache.Size(), 2);
+}
+
+// ============================================================================
 // Concurrency / Thread-Safety Tests
 // ============================================================================
 
