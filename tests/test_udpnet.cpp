@@ -310,6 +310,42 @@ TEST(UdpListenerTest, ConnectionEvents) {
   worker.Stop();
 }
 
+TEST(UdpListenerTest, BrokerPublishDoesNotHoldPeersMutex) {
+  cppudpnet::UdpListener listener(0, "127.0.0.1");
+  listener.SetDataHandler([](uint64_t, const cppudpnet::PeerAddress&,
+                             const std::vector<uint8_t>&) {});
+
+  std::atomic<bool> accessed_peer{false};
+  cpppubsub::Worker worker;
+  auto sub = listener.GetEventBroker().Subscribe<cppudpnet::ConnectionEvent>(
+      "state_events");
+  worker.AddSubscription<cppudpnet::ConnectionEvent>(
+      sub, [&listener, &accessed_peer](const cppudpnet::ConnectionEvent& event) {
+        if (event.state == cppudpnet::ConnectionState::Connected) {
+          auto addr = listener.GetPeerAddress(event.session_id);
+          EXPECT_EQ(addr.ip, event.peer.ip);
+          auto stats = listener.GetStats();
+          EXPECT_GE(stats.active_peers, 1);
+          accessed_peer.store(true);
+        }
+      });
+
+  worker.Start();
+  listener.Start();
+  uint16_t listener_port = listener.GetLocalPort();
+
+  cppudpnet::UdpSender sender;
+  sender.Start();
+  sender.Send("127.0.0.1", listener_port, "check deadlock");
+
+  EXPECT_TRUE(
+      WaitFor([&]() { return accessed_peer.load(); }, std::chrono::seconds(5)));
+
+  sender.Stop();
+  listener.Stop();
+  worker.Stop();
+}
+
 TEST(UdpListenerTest, ErrorHandler) {
   cppudpnet::UdpListener listener(0, "127.0.0.1");
   std::atomic<bool> error_called{false};

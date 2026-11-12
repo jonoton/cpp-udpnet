@@ -1044,16 +1044,21 @@ class UdpListener {
     worker_pools_.clear();
 
     // Publish disconnect events for all tracked peers
+    std::vector<ConnectionEvent> disconnect_events;
     {
       std::lock_guard<std::mutex> lock(peers_mutex_);
+      disconnect_events.reserve(peers_.size());
       for (auto &[addr, info] : peers_) {
         ConnectionEvent event;
         event.peer = addr;
         event.session_id = info.session_id;
         event.state = ConnectionState::Disconnected;
-        broker_.Publish("state_events", event);
+        disconnect_events.push_back(event);
       }
       peers_.clear();
+    }
+    for (const auto &event : disconnect_events) {
+      broker_.Publish("state_events", event);
     }
 
     // Leave all multicast groups
@@ -1396,52 +1401,66 @@ class UdpListener {
   }
 
   uint64_t TrackPeer(const PeerAddress &peer) {
-    std::lock_guard<std::mutex> lock(peers_mutex_);
-    auto it = peers_.find(peer);
-    if (it != peers_.end()) {
-      it->second.last_activity = std::chrono::steady_clock::now();
-      return it->second.session_id;
+    ConnectionEvent event;
+    bool is_new = false;
+    uint64_t session_id = 0;
+    {
+      std::lock_guard<std::mutex> lock(peers_mutex_);
+      auto it = peers_.find(peer);
+      if (it != peers_.end()) {
+        it->second.last_activity = std::chrono::steady_clock::now();
+        return it->second.session_id;
+      }
+
+      // New peer
+      PeerInfo info;
+      info.session_id = internal::GenerateRandomSessionId();
+      info.last_activity = std::chrono::steady_clock::now();
+      peers_[peer] = info;
+      stats_total_peers_.fetch_add(1, std::memory_order_relaxed);
+
+      event.peer = peer;
+      event.session_id = info.session_id;
+      event.state = ConnectionState::Connected;
+      is_new = true;
+      session_id = info.session_id;
     }
 
-    // New peer
-    PeerInfo info;
-    info.session_id = internal::GenerateRandomSessionId();
-    info.last_activity = std::chrono::steady_clock::now();
-    peers_[peer] = info;
-    stats_total_peers_.fetch_add(1, std::memory_order_relaxed);
+    if (is_new) {
+      broker_.Publish("state_events", event);
+      internal::Log(LogSeverity::Info, "UdpListener",
+                    "New peer: " + peer.ToString() + " (session " +
+                        std::to_string(session_id) + ")");
+    }
 
-    // Publish connect event
-    ConnectionEvent event;
-    event.peer = peer;
-    event.session_id = info.session_id;
-    event.state = ConnectionState::Connected;
-    broker_.Publish("state_events", event);
-
-    internal::Log(LogSeverity::Info, "UdpListener",
-                  "New peer: " + peer.ToString() + " (session " +
-                      std::to_string(info.session_id) + ")");
-
-    return info.session_id;
+    return session_id;
   }
 
   void CheckIdleTimeouts() {
     auto now = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lock(peers_mutex_);
+    std::vector<ConnectionEvent> timeout_events;
+    {
+      std::lock_guard<std::mutex> lock(peers_mutex_);
 
-    for (auto it = peers_.begin(); it != peers_.end();) {
-      if (now - it->second.last_activity > idle_timeout_) {
-        ConnectionEvent event;
-        event.peer = it->first;
-        event.session_id = it->second.session_id;
-        event.state = ConnectionState::Disconnected;
-        broker_.Publish("state_events", event);
+      for (auto it = peers_.begin(); it != peers_.end();) {
+        if (now - it->second.last_activity > idle_timeout_) {
+          ConnectionEvent event;
+          event.peer = it->first;
+          event.session_id = it->second.session_id;
+          event.state = ConnectionState::Disconnected;
+          timeout_events.push_back(event);
 
-        internal::Log(LogSeverity::Info, "UdpListener",
-                      "Peer timed out: " + it->first.ToString());
-        it = peers_.erase(it);
-      } else {
-        ++it;
+          it = peers_.erase(it);
+        } else {
+          ++it;
+        }
       }
+    }
+
+    for (const auto &event : timeout_events) {
+      broker_.Publish("state_events", event);
+      internal::Log(LogSeverity::Info, "UdpListener",
+                    "Peer timed out: " + event.peer.ToString());
     }
   }
 
