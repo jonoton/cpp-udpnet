@@ -158,6 +158,7 @@ TEST(UdpListenerTest, StatsInitiallyZero) {
   EXPECT_EQ(stats.packets_received, 0u);
   EXPECT_EQ(stats.active_peers, 0u);
   EXPECT_EQ(stats.total_peers, 0u);
+  EXPECT_EQ(stats.packets_dropped, 0u);
 }
 
 TEST(UdpListenerTest, GetLocalPort) {
@@ -363,6 +364,48 @@ TEST(UdpListenerTest, ErrorHandler) {
   EXPECT_TRUE(
       WaitFor([&]() { return error_called.load(); }, std::chrono::seconds(2)));
 
+  listener.Stop();
+}
+
+TEST(UdpListenerTest, BoundedQueueDropsPackets) {
+  cppudpnet::UdpListener listener(0, "127.0.0.1");
+  listener.SetWorkerThreads(1);
+  listener.SetMaxQueueSize(2);
+  EXPECT_EQ(listener.GetMaxQueueSize(), 2u);
+
+  std::atomic<bool> hold_worker{true};
+  std::atomic<int> processed{0};
+
+  listener.SetDataHandler([&](uint64_t, const cppudpnet::PeerAddress&,
+                              const std::vector<uint8_t>&) {
+    while (hold_worker.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    processed.fetch_add(1);
+  });
+
+  listener.Start();
+  uint16_t port = listener.GetLocalPort();
+
+  cppudpnet::UdpSender sender;
+  sender.Start();
+
+  // Send 10 packets rapidly while worker is held
+  for (int i = 0; i < 10; ++i) {
+    sender.Send("127.0.0.1", port, "flood");
+  }
+
+  // Give poll loop time to process socket and hit queue cap
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  hold_worker.store(false);
+
+  // Wait for queued tasks to finish
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  auto stats = listener.GetStats();
+  EXPECT_GT(stats.packets_dropped, 0u);
+
+  sender.Stop();
   listener.Stop();
 }
 

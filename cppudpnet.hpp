@@ -268,6 +268,7 @@ struct ListenerStats {
   uint64_t packets_received = 0;
   uint64_t active_peers = 0;
   uint64_t total_peers = 0;
+  uint64_t packets_dropped = 0;
 };
 
 /**
@@ -1191,6 +1192,8 @@ class UdpListener {
       stats.active_peers = peers_.size();
     }
     stats.total_peers = stats_total_peers_.load(std::memory_order_relaxed);
+    stats.packets_dropped =
+        stats_packets_dropped_.load(std::memory_order_relaxed);
     return stats;
   }
 
@@ -1303,6 +1306,19 @@ class UdpListener {
   void SetWorkerThreads(size_t count) { worker_threads_ = count; }
 
   /**
+   * @brief Sets the maximum pending task queue size per worker pool.
+   * When exceeded, incoming datagram tasks are dropped to prevent unbounded memory growth.
+   * @param size Maximum queue size (default: 10000; 0 means unbounded).
+   */
+  void SetMaxQueueSize(size_t size) { max_queue_size_ = size; }
+
+  /**
+   * @brief Gets the maximum pending task queue size per worker pool.
+   * @return The maximum queue size.
+   */
+  size_t GetMaxQueueSize() const { return max_queue_size_; }
+
+  /**
    * @brief Enables or disables Don't Fragment (DF) on the socket.
    * @param enabled Whether to enable Don't Fragment.
    */
@@ -1380,6 +1396,15 @@ class UdpListener {
 
           size_t pool_idx =
               std::hash<uint64_t>{}(session_id) % worker_pools_.size();
+
+          if (max_queue_size_ > 0 &&
+              worker_pools_[pool_idx]->PendingTasks() >= max_queue_size_) {
+            stats_packets_dropped_.fetch_add(1, std::memory_order_relaxed);
+            internal::Log(LogSeverity::Warn, "UdpListener",
+                          "Worker pool queue full, dropping datagram from " +
+                              peer.ToString());
+            continue;
+          }
 
           (void)worker_pools_[pool_idx]->Enqueue(
               [this, session_id, peer, data = std::move(data)]() {
@@ -1585,6 +1610,8 @@ class UdpListener {
   bool dont_fragment_;
   uint32_t max_pacing_rate_;
   size_t worker_threads_ = std::thread::hardware_concurrency();
+  size_t max_queue_size_ = 10000;
+  std::atomic<uint64_t> stats_packets_dropped_{0};
 
   std::thread poll_thread_;
   internal::WakeUpChannel wakeup_;
