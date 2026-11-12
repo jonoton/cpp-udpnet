@@ -351,6 +351,14 @@ TEST(UdpSenderTest, StartAndStop) {
   EXPECT_NO_THROW(sender.Stop());
 }
 
+TEST(UdpSenderTest, StartBoundPort) {
+  cppudpnet::UdpSender sender;
+  sender.Bind(0);
+  EXPECT_NO_THROW(sender.Start());
+  EXPECT_GT(sender.GetLocalPort(), 0);
+  EXPECT_NO_THROW(sender.Stop());
+}
+
 TEST(UdpSenderTest, DoubleStartThrows) {
   cppudpnet::UdpSender sender;
   sender.Start();

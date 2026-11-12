@@ -1619,13 +1619,24 @@ class UdpSender {
 
     // If bound, start receive loop
     if (bound_) {
-      sockaddr_in6 addr{};
-      addr.sin6_family = AF_INET6;
-      addr.sin6_addr = in6addr_any;
-      addr.sin6_port = htons(bind_port_);
+      int bind_res = -1;
+      if (socket_family_ == AF_INET) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_port = htons(bind_port_);
+        bind_res = bind(socket_, reinterpret_cast<const sockaddr *>(&addr),
+                        sizeof(addr));
+      } else {
+        sockaddr_in6 addr{};
+        addr.sin6_family = AF_INET6;
+        addr.sin6_addr = in6addr_any;
+        addr.sin6_port = htons(bind_port_);
+        bind_res = bind(socket_, reinterpret_cast<const sockaddr *>(&addr),
+                        sizeof(addr));
+      }
 
-      if (bind(socket_, reinterpret_cast<const sockaddr *>(&addr),
-               sizeof(addr)) < 0) {
+      if (bind_res < 0) {
         int err = GetLastSocketError();
         CLOSE_SOCKET(socket_);
         socket_ = INVALID_SOCKET;
