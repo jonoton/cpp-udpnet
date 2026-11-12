@@ -48,7 +48,9 @@ using pollfd_t = WSAPOLLFD;
 #define IN_PROGRESS_ERROR WSAEWOULDBLOCK
 #define WOULD_BLOCK_ERROR WSAEWOULDBLOCK
 #define GET_SOCKET_ERROR WSAGetLastError()
+#if !defined(__MINGW32__) && !defined(_SSIZE_T_DEFINED)
 using ssize_t = int;
+#endif
 using socket_buf_size_t = int;
 #define SEND_FLAGS 0
 #define TIMEOUT_ERROR_CODE WSAETIMEDOUT
@@ -608,6 +610,9 @@ struct ResolvedAddress {
 };
 
 inline ResolvedAddress ResolveAddress(const std::string &host, uint16_t port) {
+#ifdef _WIN32
+  EnsureWinsockInitialized();
+#endif
   ResolvedAddress result;
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
