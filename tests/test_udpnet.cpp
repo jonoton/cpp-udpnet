@@ -542,6 +542,38 @@ TEST(UdpListenerTest, IdleTimeout) {
 // Error Handler Test for UdpSender
 // ============================================================================
 
+TEST(UdpSenderTest, ResolveAddressFailureDoesNotThrow) {
+  cppudpnet::UdpSender sender;
+  std::atomic<bool> error_called{false};
+  sender.SetErrorHandler(
+      [&error_called](int, const std::string&) { error_called = true; });
+  sender.Start();
+
+  EXPECT_NO_THROW({
+    bool sent = sender.Send("this.hostname.should.never.exist.invalid.domain", 8080, "test");
+    EXPECT_FALSE(sent);
+  });
+  EXPECT_TRUE(error_called.load());
+
+  sender.Stop();
+}
+
+TEST(UdpListenerTest, ResolveAddressFailureDoesNotThrow) {
+  cppudpnet::UdpListener listener(0, "127.0.0.1");
+  std::atomic<bool> error_called{false};
+  listener.SetErrorHandler(
+      [&error_called](int, const std::string&) { error_called = true; });
+  listener.Start();
+
+  EXPECT_NO_THROW({
+    bool sent = listener.Send("this.hostname.should.never.exist.invalid.domain", 8080, "test");
+    EXPECT_FALSE(sent);
+  });
+  EXPECT_TRUE(error_called.load());
+
+  listener.Stop();
+}
+
 TEST(UdpSenderTest, ErrorHandler) {
   cppudpnet::UdpSender sender;
   std::atomic<bool> error_called{false};

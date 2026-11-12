@@ -1080,9 +1080,9 @@ class UdpListener {
    * @param peer The destination peer address.
    * @param data The raw byte data to send.
    */
-  void Send(const PeerAddress &peer, const std::vector<uint8_t> &data) {
-    if (socket_ == INVALID_SOCKET || !running_.load()) return;
-    SendInternal(peer, data.data(), data.size());
+  bool Send(const PeerAddress &peer, const std::vector<uint8_t> &data) {
+    if (socket_ == INVALID_SOCKET || !running_.load()) return false;
+    return SendInternal(peer, data.data(), data.size());
   }
 
   /**
@@ -1090,10 +1090,10 @@ class UdpListener {
    * @param peer The destination peer address.
    * @param text The string data to send.
    */
-  void Send(const PeerAddress &peer, const std::string &text) {
-    if (socket_ == INVALID_SOCKET || !running_.load()) return;
-    SendInternal(peer, reinterpret_cast<const uint8_t *>(text.data()),
-                 text.size());
+  bool Send(const PeerAddress &peer, const std::string &text) {
+    if (socket_ == INVALID_SOCKET || !running_.load()) return false;
+    return SendInternal(peer, reinterpret_cast<const uint8_t *>(text.data()),
+                        text.size());
   }
 
   /**
@@ -1102,9 +1102,9 @@ class UdpListener {
    * @param port The destination port.
    * @param data The raw byte data to send.
    */
-  void Send(const std::string &host, uint16_t port,
+  bool Send(const std::string &host, uint16_t port,
             const std::vector<uint8_t> &data) {
-    Send(PeerAddress{host, port}, data);
+    return Send(PeerAddress{host, port}, data);
   }
 
   /**
@@ -1113,8 +1113,8 @@ class UdpListener {
    * @param port The destination port.
    * @param text The string data to send.
    */
-  void Send(const std::string &host, uint16_t port, const std::string &text) {
-    Send(PeerAddress{host, port}, text);
+  bool Send(const std::string &host, uint16_t port, const std::string &text) {
+    return Send(PeerAddress{host, port}, text);
   }
 
   /**
@@ -1445,8 +1445,25 @@ class UdpListener {
     }
   }
 
-  void SendInternal(const PeerAddress &peer, const uint8_t *data, size_t len) {
-    auto resolved = resolver_cache_.Resolve(peer.ip, peer.port);
+  bool SendInternal(const PeerAddress &peer, const uint8_t *data, size_t len) {
+    internal::ResolvedAddress resolved;
+    try {
+      resolved = resolver_cache_.Resolve(peer.ip, peer.port);
+    } catch (const std::exception &ex) {
+      internal::Log(LogSeverity::Error, "UdpListener",
+                    "ResolveAddress failed for " + peer.ToString() + ": " +
+                        ex.what());
+      ReportError(0, "ResolveAddress failed for " + peer.ToString() + ": " +
+                         ex.what());
+      return false;
+    } catch (...) {
+      internal::Log(LogSeverity::Error, "UdpListener",
+                    "ResolveAddress failed for " + peer.ToString() +
+                        ": unknown error");
+      ReportError(0, "ResolveAddress failed for " + peer.ToString() +
+                         ": unknown error");
+      return false;
+    }
 
     ssize_t sent =
         internal::PerformSendTo(socket_, socket_family_, resolved, data, len);
@@ -1454,12 +1471,13 @@ class UdpListener {
     if (sent < 0) {
       int err = GetLastSocketError();
       ReportError(err, "sendto() failed to " + peer.ToString());
-      return;
+      return false;
     }
 
     stats_bytes_sent_.fetch_add(static_cast<uint64_t>(sent),
                                 std::memory_order_relaxed);
     stats_packets_sent_.fetch_add(1, std::memory_order_relaxed);
+    return true;
   }
 
   void JoinMulticastInternal(const std::string &group_address) {
@@ -1790,10 +1808,10 @@ class UdpSender {
    * @param port The destination port.
    * @param data The raw byte data to send.
    */
-  void Send(const std::string &host, uint16_t port,
+  bool Send(const std::string &host, uint16_t port,
             const std::vector<uint8_t> &data) {
-    if (socket_ == INVALID_SOCKET || !running_.load()) return;
-    SendInternal(PeerAddress{host, port}, data.data(), data.size());
+    if (socket_ == INVALID_SOCKET || !running_.load()) return false;
+    return SendInternal(PeerAddress{host, port}, data.data(), data.size());
   }
 
   /**
@@ -1802,10 +1820,11 @@ class UdpSender {
    * @param port The destination port.
    * @param text The string data to send.
    */
-  void Send(const std::string &host, uint16_t port, const std::string &text) {
-    if (socket_ == INVALID_SOCKET || !running_.load()) return;
-    SendInternal(PeerAddress{host, port},
-                 reinterpret_cast<const uint8_t *>(text.data()), text.size());
+  bool Send(const std::string &host, uint16_t port, const std::string &text) {
+    if (socket_ == INVALID_SOCKET || !running_.load()) return false;
+    return SendInternal(PeerAddress{host, port},
+                        reinterpret_cast<const uint8_t *>(text.data()),
+                        text.size());
   }
 
   /**
@@ -1813,9 +1832,9 @@ class UdpSender {
    * @param peer The destination peer address.
    * @param data The raw byte data to send.
    */
-  void Send(const PeerAddress &peer, const std::vector<uint8_t> &data) {
-    if (socket_ == INVALID_SOCKET || !running_.load()) return;
-    SendInternal(peer, data.data(), data.size());
+  bool Send(const PeerAddress &peer, const std::vector<uint8_t> &data) {
+    if (socket_ == INVALID_SOCKET || !running_.load()) return false;
+    return SendInternal(peer, data.data(), data.size());
   }
 
   /**
@@ -1823,10 +1842,10 @@ class UdpSender {
    * @param peer The destination peer address.
    * @param text The string data to send.
    */
-  void Send(const PeerAddress &peer, const std::string &text) {
-    if (socket_ == INVALID_SOCKET || !running_.load()) return;
-    SendInternal(peer, reinterpret_cast<const uint8_t *>(text.data()),
-                 text.size());
+  bool Send(const PeerAddress &peer, const std::string &text) {
+    if (socket_ == INVALID_SOCKET || !running_.load()) return false;
+    return SendInternal(peer, reinterpret_cast<const uint8_t *>(text.data()),
+                        text.size());
   }
 
   /**
@@ -2051,8 +2070,25 @@ class UdpSender {
     }
   }
 
-  void SendInternal(const PeerAddress &peer, const uint8_t *data, size_t len) {
-    auto resolved = resolver_cache_.Resolve(peer.ip, peer.port);
+  bool SendInternal(const PeerAddress &peer, const uint8_t *data, size_t len) {
+    internal::ResolvedAddress resolved;
+    try {
+      resolved = resolver_cache_.Resolve(peer.ip, peer.port);
+    } catch (const std::exception &ex) {
+      internal::Log(LogSeverity::Error, "UdpSender",
+                    "ResolveAddress failed for " + peer.ToString() + ": " +
+                        ex.what());
+      ReportError(0, "ResolveAddress failed for " + peer.ToString() + ": " +
+                         ex.what());
+      return false;
+    } catch (...) {
+      internal::Log(LogSeverity::Error, "UdpSender",
+                    "ResolveAddress failed for " + peer.ToString() +
+                        ": unknown error");
+      ReportError(0, "ResolveAddress failed for " + peer.ToString() +
+                         ": unknown error");
+      return false;
+    }
 
     ssize_t sent =
         internal::PerformSendTo(socket_, socket_family_, resolved, data, len);
@@ -2060,12 +2096,13 @@ class UdpSender {
     if (sent < 0) {
       int err = GetLastSocketError();
       ReportError(err, "sendto() failed to " + peer.ToString());
-      return;
+      return false;
     }
 
     stats_bytes_sent_.fetch_add(static_cast<uint64_t>(sent),
                                 std::memory_order_relaxed);
     stats_packets_sent_.fetch_add(1, std::memory_order_relaxed);
+    return true;
   }
 
   void JoinMulticastInternal(const std::string &group_address) {
