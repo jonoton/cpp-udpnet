@@ -87,7 +87,7 @@ using pollfd_t = struct pollfd;
 
 namespace cppudpnet {
 constexpr int VERSION_MAJOR = 1;
-constexpr int VERSION_MINOR = 4;
+constexpr int VERSION_MINOR = 5;
 constexpr int VERSION_PATCH = 0;
 
 /**
