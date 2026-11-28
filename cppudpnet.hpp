@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -17,6 +19,7 @@
 #include <mutex>
 #include <random>
 #include <shared_mutex>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -62,6 +65,7 @@ using socket_buf_size_t = int;
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 using socket_t = int;
@@ -87,7 +91,7 @@ using pollfd_t = struct pollfd;
 
 namespace cppudpnet {
 constexpr int VERSION_MAJOR = 1;
-constexpr int VERSION_MINOR = 5;
+constexpr int VERSION_MINOR = 6;
 constexpr int VERSION_PATCH = 0;
 
 /**
@@ -271,6 +275,7 @@ struct ListenerStats {
   uint64_t active_peers = 0;
   uint64_t total_peers = 0;
   uint64_t packets_dropped = 0;
+  uint64_t packets_truncated = 0;  // Larger than max datagram size; discarded
 };
 
 /**
@@ -281,6 +286,7 @@ struct SenderStats {
   uint64_t bytes_received = 0;
   uint64_t packets_sent = 0;
   uint64_t packets_received = 0;
+  uint64_t packets_truncated = 0;  // Larger than max datagram size; discarded
 };
 
 namespace internal {
@@ -609,13 +615,20 @@ struct ResolvedAddress {
   int family = AF_INET;
 };
 
-inline ResolvedAddress ResolveAddress(const std::string &host, uint16_t port) {
+/**
+ * @brief Resolves host:port to a socket address.
+ * @param family AF_INET to only accept IPv4 results (for IPv4-only sockets),
+ * or AF_UNSPEC to accept the first result of any family.
+ * @throws std::runtime_error If resolution fails.
+ */
+inline ResolvedAddress ResolveAddress(const std::string &host, uint16_t port,
+                                      int family = AF_UNSPEC) {
 #ifdef _WIN32
   EnsureWinsockInitialized();
 #endif
   ResolvedAddress result;
   addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
+  hints.ai_family = family;
   hints.ai_socktype = SOCK_DGRAM;
   hints.ai_protocol = IPPROTO_UDP;
 
@@ -704,8 +717,9 @@ class AddressResolverCache {
     return cache_.size();
   }
 
-  ResolvedAddress Resolve(const std::string &host, uint16_t port) {
-    PeerAddress addr{host, port};
+  ResolvedAddress Resolve(const std::string &host, uint16_t port,
+                          int family = AF_UNSPEC) {
+    CacheKey addr{host, port, family};
     auto now = std::chrono::steady_clock::now();
     {
       std::shared_lock<std::shared_mutex> lock(mutex_);
@@ -715,7 +729,7 @@ class AddressResolverCache {
       }
     }
 
-    ResolvedAddress resolved = ResolveAddress(host, port);
+    ResolvedAddress resolved = ResolveAddress(host, port, family);
 
     std::unique_lock<std::shared_mutex> lock(mutex_);
     now = std::chrono::steady_clock::now();
@@ -738,10 +752,29 @@ class AddressResolverCache {
   }
 
  private:
+  struct CacheKey {
+    std::string host;
+    uint16_t port = 0;
+    int family = AF_UNSPEC;
+    bool operator==(const CacheKey &other) const {
+      return port == other.port && family == other.family &&
+             host == other.host;
+    }
+  };
+
+  struct CacheKeyHash {
+    size_t operator()(const CacheKey &key) const {
+      size_t h = std::hash<std::string>{}(key.host);
+      h ^= std::hash<uint16_t>{}(key.port) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      h ^= std::hash<int>{}(key.family) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+
   struct CacheEntry {
     ResolvedAddress resolved;
     std::chrono::steady_clock::time_point expiry;
-    std::list<PeerAddress>::iterator order_it;
+    std::list<CacheKey>::iterator order_it;
   };
 
   void EvictLocked() {
@@ -764,8 +797,122 @@ class AddressResolverCache {
   mutable std::shared_mutex mutex_;
   size_t max_size_;
   std::chrono::milliseconds ttl_;
-  std::list<PeerAddress> order_;
-  std::unordered_map<PeerAddress, CacheEntry, PeerAddressHash> cache_;
+  std::list<CacheKey> order_;
+  std::unordered_map<CacheKey, CacheEntry, CacheKeyHash> cache_;
+};
+
+/**
+ * @brief Clamps a buffer size to the int range expected by setsockopt().
+ */
+inline int ClampToInt(size_t value) {
+  return value > static_cast<size_t>(INT_MAX) ? INT_MAX
+                                              : static_cast<int>(value);
+}
+
+/**
+ * @brief Receives one datagram, reporting whether it was truncated because it
+ * did not fit in the buffer.
+ * @return Bytes read (the buffer size when truncated), or -1 on error with the
+ * socket error left for GetLastSocketError().
+ */
+inline ssize_t RecvDatagram(socket_t fd, uint8_t *buf, size_t len,
+                            sockaddr_storage *src, bool *truncated) {
+  *truncated = false;
+#ifdef _WIN32
+  int src_len = static_cast<int>(sizeof(*src));
+  int n = recvfrom(fd, reinterpret_cast<char *>(buf), static_cast<int>(len), 0,
+                   reinterpret_cast<sockaddr *>(src), &src_len);
+  if (n < 0 && WSAGetLastError() == WSAEMSGSIZE) {
+    *truncated = true;
+    return static_cast<ssize_t>(len);
+  }
+  return static_cast<ssize_t>(n);
+#else
+  iovec iov{};
+  iov.iov_base = buf;
+  iov.iov_len = len;
+  msghdr msg{};
+  msg.msg_name = src;
+  msg.msg_namelen = sizeof(*src);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  ssize_t n = recvmsg(fd, &msg, 0);
+  if (n >= 0 && (msg.msg_flags & MSG_TRUNC)) {
+    *truncated = true;
+  }
+  return n;
+#endif
+}
+
+/**
+ * @brief Identifies the UdpListener/UdpSender whose internal thread (worker or
+ * poll loop) is the current thread, so Stop() can refuse to join itself.
+ */
+inline const void *&CallbackThreadOwner() {
+  thread_local const void *owner = nullptr;
+  return owner;
+}
+
+/**
+ * @brief Tracks calls that are using a socket so Stop() can wait for them to
+ * finish before closing it.
+ *
+ * A caller enters only while the owner's running flag is set. Stop() clears
+ * the flag first, so new callers back out immediately and WaitIdle() only
+ * waits for calls already in flight (no writer starvation, unlike a
+ * reader/writer lock).
+ */
+class SocketUseGate {
+ public:
+  bool Enter(const std::atomic<bool> &running) {
+    if (!running.load()) return false;
+    in_flight_.fetch_add(1);
+    if (!running.load()) {  // Stop() began between the check and increment
+      Leave(running);
+      return false;
+    }
+    return true;
+  }
+
+  void Leave(const std::atomic<bool> &running) {
+    // Only notify once Stop() has begun: if running is still observed true
+    // here, Stop()'s later WaitIdle() is guaranteed to see the decrement.
+    if (in_flight_.fetch_sub(1) == 1 && !running.load()) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      idle_cv_.notify_all();
+    }
+  }
+
+  /// Must be called after the running flag has been cleared.
+  void WaitIdle() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    idle_cv_.wait(lock, [this]() { return in_flight_.load() == 0; });
+  }
+
+ private:
+  std::atomic<int> in_flight_{0};
+  std::mutex mutex_;
+  std::condition_variable idle_cv_;
+};
+
+/**
+ * @brief RAII guard for SocketUseGate.
+ */
+class SocketUse {
+ public:
+  SocketUse(SocketUseGate &gate, const std::atomic<bool> &running)
+      : gate_(gate), running_(running), entered_(gate.Enter(running)) {}
+  ~SocketUse() {
+    if (entered_) gate_.Leave(running_);
+  }
+  SocketUse(const SocketUse &) = delete;
+  SocketUse &operator=(const SocketUse &) = delete;
+  explicit operator bool() const { return entered_; }
+
+ private:
+  SocketUseGate &gate_;
+  const std::atomic<bool> &running_;
+  bool entered_;
 };
 
 }  // namespace internal
@@ -869,13 +1016,13 @@ class UdpListener {
         }
 
         if (recv_buf_size_ > 0) {
-          int size = static_cast<int>(recv_buf_size_);
+          int size = internal::ClampToInt(recv_buf_size_);
           setsockopt(socket_, SOL_SOCKET, SO_RCVBUF,
                      reinterpret_cast<const char *>(&size), sizeof(size));
         }
 
         if (send_buf_size_ > 0) {
-          int size = static_cast<int>(send_buf_size_);
+          int size = internal::ClampToInt(send_buf_size_);
           setsockopt(socket_, SOL_SOCKET, SO_SNDBUF,
                      reinterpret_cast<const char *>(&size), sizeof(size));
         }
@@ -932,13 +1079,13 @@ class UdpListener {
       }
 
       if (recv_buf_size_ > 0) {
-        int size = static_cast<int>(recv_buf_size_);
+        int size = internal::ClampToInt(recv_buf_size_);
         setsockopt(socket_, SOL_SOCKET, SO_RCVBUF,
                    reinterpret_cast<const char *>(&size), sizeof(size));
       }
 
       if (send_buf_size_ > 0) {
-        int size = static_cast<int>(send_buf_size_);
+        int size = internal::ClampToInt(send_buf_size_);
         setsockopt(socket_, SOL_SOCKET, SO_SNDBUF,
                    reinterpret_cast<const char *>(&size), sizeof(size));
       }
@@ -996,7 +1143,13 @@ class UdpListener {
       }
     }
 
-    internal::SetSocketNonBlocking(socket_);
+    try {
+      internal::SetSocketNonBlocking(socket_);
+    } catch (...) {
+      CLOSE_SOCKET(socket_);
+      socket_ = INVALID_SOCKET;
+      throw;
+    }
 
     if (!wakeup_.Initialize()) {
       CLOSE_SOCKET(socket_);
@@ -1037,6 +1190,10 @@ class UdpListener {
    * cleans up all resources.
    */
   void Stop() {
+    if (internal::CallbackThreadOwner() == this) {
+      throw std::logic_error(
+          "UdpListener::Stop() cannot be called from its own handler threads");
+    }
     if (!running_.exchange(false)) {
       return;
     }
@@ -1067,18 +1224,25 @@ class UdpListener {
       broker_.Publish("state_events", event);
     }
 
-    // Leave all multicast groups
     {
-      std::lock_guard<std::mutex> lock(multicast_mutex_);
-      for (const auto &group : multicast_groups_) {
-        LeaveMulticastInternal(group);
-      }
-      multicast_groups_.clear();
-    }
+      // running_ is already false: wait for in-flight Send()/JoinMulticast()/
+      // GetLocalPort() calls so the socket is never closed (and its descriptor
+      // reused) underneath them.
+      socket_gate_.WaitIdle();
 
-    if (socket_ != INVALID_SOCKET) {
-      CLOSE_SOCKET(socket_);
-      socket_ = INVALID_SOCKET;
+      // Leave all multicast groups
+      {
+        std::lock_guard<std::mutex> lock(multicast_mutex_);
+        for (const auto &group : multicast_groups_) {
+          LeaveMulticastInternal(group);
+        }
+        multicast_groups_.clear();
+      }
+
+      if (socket_ != INVALID_SOCKET) {
+        CLOSE_SOCKET(socket_);
+        socket_ = INVALID_SOCKET;
+      }
     }
 
     wakeup_.Close();
@@ -1092,7 +1256,6 @@ class UdpListener {
    * @param data The raw byte data to send.
    */
   bool Send(const PeerAddress &peer, const std::vector<uint8_t> &data) {
-    if (socket_ == INVALID_SOCKET || !running_.load()) return false;
     return SendInternal(peer, data.data(), data.size());
   }
 
@@ -1102,7 +1265,6 @@ class UdpListener {
    * @param text The string data to send.
    */
   bool Send(const PeerAddress &peer, const std::string &text) {
-    if (socket_ == INVALID_SOCKET || !running_.load()) return false;
     return SendInternal(peer, reinterpret_cast<const uint8_t *>(text.data()),
                         text.size());
   }
@@ -1133,12 +1295,16 @@ class UdpListener {
    * @param group_address The multicast group IP address.
    */
   void JoinMulticast(const std::string &group_address) {
-    if (socket_ == INVALID_SOCKET) {
-      throw std::runtime_error("Cannot join multicast: socket not open");
+    {
+      internal::SocketUse use(socket_gate_, running_);
+      if (!use || socket_ == INVALID_SOCKET) {
+        throw std::runtime_error("Cannot join multicast: socket not open");
+      }
+      JoinMulticastInternal(group_address);
+      std::lock_guard<std::mutex> lock(multicast_mutex_);
+      multicast_groups_.insert(group_address);
     }
-    JoinMulticastInternal(group_address);
-    std::lock_guard<std::mutex> lock(multicast_mutex_);
-    multicast_groups_.insert(group_address);
+    // Log outside the socket gate so a logger may safely call Stop().
     internal::Log(LogSeverity::Info, "UdpListener",
                   "Joined multicast group " + group_address);
   }
@@ -1148,10 +1314,13 @@ class UdpListener {
    * @param group_address The multicast group IP address.
    */
   void LeaveMulticast(const std::string &group_address) {
-    if (socket_ == INVALID_SOCKET) return;
-    LeaveMulticastInternal(group_address);
-    std::lock_guard<std::mutex> lock(multicast_mutex_);
-    multicast_groups_.erase(group_address);
+    {
+      internal::SocketUse use(socket_gate_, running_);
+      if (!use || socket_ == INVALID_SOCKET) return;
+      LeaveMulticastInternal(group_address);
+      std::lock_guard<std::mutex> lock(multicast_mutex_);
+      multicast_groups_.erase(group_address);
+    }
     internal::Log(LogSeverity::Info, "UdpListener",
                   "Left multicast group " + group_address);
   }
@@ -1192,6 +1361,8 @@ class UdpListener {
     stats.packets_sent = stats_packets_sent_.load(std::memory_order_relaxed);
     stats.packets_received =
         stats_packets_received_.load(std::memory_order_relaxed);
+    stats.packets_truncated =
+        stats_packets_truncated_.load(std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> lock(peers_mutex_);
       stats.active_peers = peers_.size();
@@ -1207,7 +1378,8 @@ class UdpListener {
    * @return The bound local port, or 0 if not bound/started.
    */
   uint16_t GetLocalPort() const {
-    if (socket_ == INVALID_SOCKET) return 0;
+    internal::SocketUse use(socket_gate_, running_);
+    if (!use || socket_ == INVALID_SOCKET) return 0;
     sockaddr_storage addr{};
     socklen_t len = sizeof(addr);
     if (getsockname(socket_, reinterpret_cast<sockaddr *>(&addr), &len) == 0) {
@@ -1291,8 +1463,8 @@ class UdpListener {
    */
   UdpProfile GetProfile() const {
     UdpProfile profile;
-    profile.socket_recv_buffer_size = static_cast<int>(recv_buf_size_);
-    profile.socket_send_buffer_size = static_cast<int>(send_buf_size_);
+    profile.socket_recv_buffer_size = internal::ClampToInt(recv_buf_size_);
+    profile.socket_send_buffer_size = internal::ClampToInt(send_buf_size_);
     profile.max_datagram_size = max_datagram_size_;
     return profile;
   }
@@ -1344,7 +1516,8 @@ class UdpListener {
   };
 
   void PollLoop() {
-    std::vector<uint8_t> recv_buffer(max_datagram_size_);
+    internal::CallbackThreadOwner() = this;
+    std::vector<uint8_t> recv_buffer(std::max<size_t>(1, max_datagram_size_));
 
     while (running_.load()) {
       pollfd_t fds[2];
@@ -1371,21 +1544,33 @@ class UdpListener {
       if (fds[0].revents & POLLIN) {
         while (running_.load()) {
           sockaddr_storage src_addr{};
-          socklen_t src_len = sizeof(src_addr);
+          bool truncated = false;
 
           ssize_t bytes_read =
-              recvfrom(socket_, reinterpret_cast<char *>(recv_buffer.data()),
-                       static_cast<socket_buf_size_t>(recv_buffer.size()), 0,
-                       reinterpret_cast<sockaddr *>(&src_addr), &src_len);
+              internal::RecvDatagram(socket_, recv_buffer.data(),
+                                     recv_buffer.size(), &src_addr, &truncated);
 
-          if (bytes_read <= 0) {
-            if (bytes_read < 0) {
-              int err = GetLastSocketError();
-              if (err == WOULD_BLOCK_ERROR || err == INTR_ERROR) break;
-              ReportError(err, "recvfrom() failed");
-            }
+          if (bytes_read < 0) {
+            int err = GetLastSocketError();
+            if (err == WOULD_BLOCK_ERROR || err == INTR_ERROR) break;
+            ReportError(err, "recvfrom() failed");
             break;
           }
+
+          if (truncated) {
+            stats_packets_truncated_.fetch_add(1, std::memory_order_relaxed);
+            internal::Log(
+                LogSeverity::Warn, "UdpListener",
+                "Dropping datagram from " +
+                    internal::SockAddrToPeerAddress(
+                        reinterpret_cast<const sockaddr *>(&src_addr))
+                        .ToString() +
+                    " larger than max datagram size (" +
+                    std::to_string(recv_buffer.size()) + " bytes)");
+            continue;
+          }
+
+          if (bytes_read == 0) break;
 
           stats_bytes_received_.fetch_add(static_cast<uint64_t>(bytes_read),
                                           std::memory_order_relaxed);
@@ -1413,6 +1598,8 @@ class UdpListener {
 
           (void)worker_pools_[pool_idx]->Enqueue(
               [this, session_id, peer, data = std::move(data)]() {
+                // Worker threads belong exclusively to this listener.
+                internal::CallbackThreadOwner() = this;
                 DataHandler handler;
                 {
                   std::shared_lock<std::shared_mutex> lock(handler_mutex_);
@@ -1495,30 +1682,43 @@ class UdpListener {
   }
 
   bool SendInternal(const PeerAddress &peer, const uint8_t *data, size_t len) {
+    int family;
+    {
+      internal::SocketUse use(socket_gate_, running_);
+      if (!use || socket_ == INVALID_SOCKET) return false;
+      family = socket_family_;
+    }
+
+    // Resolve outside the socket gate so a slow DNS lookup never delays Stop(). An IPv4-only socket
+    // can only reach IPv4 destinations, so restrict resolution accordingly.
     internal::ResolvedAddress resolved;
+    std::string error;
     try {
-      resolved = resolver_cache_.Resolve(peer.ip, peer.port);
+      resolved = resolver_cache_.Resolve(
+          peer.ip, peer.port, family == AF_INET ? AF_INET : AF_UNSPEC);
     } catch (const std::exception &ex) {
-      internal::Log(LogSeverity::Error, "UdpListener",
-                    "ResolveAddress failed for " + peer.ToString() + ": " +
-                        ex.what());
-      ReportError(0, "ResolveAddress failed for " + peer.ToString() + ": " +
-                         ex.what());
-      return false;
+      error = ex.what();
     } catch (...) {
-      internal::Log(LogSeverity::Error, "UdpListener",
-                    "ResolveAddress failed for " + peer.ToString() +
-                        ": unknown error");
-      ReportError(0, "ResolveAddress failed for " + peer.ToString() +
-                         ": unknown error");
+      error = "unknown error";
+    }
+    if (!error.empty()) {
+      ReportError(0, "ResolveAddress failed for " + peer.ToString() + ": " +
+                         error);
       return false;
     }
 
-    ssize_t sent =
-        internal::PerformSendTo(socket_, socket_family_, resolved, data, len);
+    ssize_t sent;
+    int err = 0;
+    {
+      internal::SocketUse use(socket_gate_, running_);
+      if (!use || socket_ == INVALID_SOCKET) return false;
+      sent = internal::PerformSendTo(socket_, socket_family_, resolved, data,
+                                     len);
+      if (sent < 0) err = GetLastSocketError();
+    }
 
+    // Report outside the gate so an error handler may safely call Stop().
     if (sent < 0) {
-      int err = GetLastSocketError();
       ReportError(err, "sendto() failed to " + peer.ToString());
       return false;
     }
@@ -1597,7 +1797,15 @@ class UdpListener {
       handler = error_handler_;
     }
     if (handler) {
-      handler(error_code, message);
+      try {
+        handler(error_code, message);
+      } catch (const std::exception &ex) {
+        internal::Log(LogSeverity::Error, "UdpListener",
+                      std::string("Exception in error handler: ") + ex.what());
+      } catch (...) {
+        internal::Log(LogSeverity::Error, "UdpListener",
+                      "Unknown exception in error handler");
+      }
     }
   }
 
@@ -1634,6 +1842,11 @@ class UdpListener {
   ErrorHandler error_handler_;
 
   internal::AddressResolverCache resolver_cache_;
+
+  // Lets Stop() wait for Send(), JoinMulticast() or GetLocalPort() calls on
+  // other threads before closing socket_.
+  mutable internal::SocketUseGate socket_gate_;
+  std::atomic<uint64_t> stats_packets_truncated_{0};
 
   // Atomic stats counters
   std::atomic<uint64_t> stats_bytes_sent_{0};
@@ -1715,13 +1928,13 @@ class UdpSender {
     }
 
     if (recv_buf_size_ > 0) {
-      int size = static_cast<int>(recv_buf_size_);
+      int size = internal::ClampToInt(recv_buf_size_);
       setsockopt(socket_, SOL_SOCKET, SO_RCVBUF,
                  reinterpret_cast<const char *>(&size), sizeof(size));
     }
 
     if (send_buf_size_ > 0) {
-      int size = static_cast<int>(send_buf_size_);
+      int size = internal::ClampToInt(send_buf_size_);
       setsockopt(socket_, SOL_SOCKET, SO_SNDBUF,
                  reinterpret_cast<const char *>(&size), sizeof(size));
     }
@@ -1762,9 +1975,13 @@ class UdpSender {
     }
 #endif
 
-    internal::SetSocketNonBlocking(socket_);
-
-    running_.store(true);
+    try {
+      internal::SetSocketNonBlocking(socket_);
+    } catch (...) {
+      CLOSE_SOCKET(socket_);
+      socket_ = INVALID_SOCKET;
+      throw;
+    }
 
     // If bound, start receive loop
     if (bound_) {
@@ -1789,7 +2006,6 @@ class UdpSender {
         int err = GetLastSocketError();
         CLOSE_SOCKET(socket_);
         socket_ = INVALID_SOCKET;
-        running_.store(false);
         throw std::system_error(err, std::system_category(),
                                 "Failed to bind UDP sender socket on port " +
                                     std::to_string(bind_port_));
@@ -1798,11 +2014,15 @@ class UdpSender {
       if (!wakeup_.Initialize()) {
         CLOSE_SOCKET(socket_);
         socket_ = INVALID_SOCKET;
-        running_.store(false);
         throw std::runtime_error("Failed to initialize wakeup channel");
       }
 
+      running_.store(true);
       poll_thread_ = std::thread([this]() { PollLoop(); });
+    } else {
+      // Publish running_ only after the socket is fully set up, so Send() and
+      // friends never observe a socket that a failing Start() then closes.
+      running_.store(true);
     }
 
     internal::Log(LogSeverity::Info, "UdpSender", "Started");
@@ -1812,6 +2032,10 @@ class UdpSender {
    * @brief Stops the sender.
    */
   void Stop() {
+    if (internal::CallbackThreadOwner() == this) {
+      throw std::logic_error(
+          "UdpSender::Stop() cannot be called from its own handler threads");
+    }
     if (!running_.exchange(false)) {
       return;
     }
@@ -1822,18 +2046,25 @@ class UdpSender {
       poll_thread_.join();
     }
 
-    // Leave all multicast groups
     {
-      std::lock_guard<std::mutex> lock(multicast_mutex_);
-      for (const auto &group : multicast_groups_) {
-        LeaveMulticastInternal(group);
-      }
-      multicast_groups_.clear();
-    }
+      // running_ is already false: wait for in-flight Send()/JoinMulticast()/
+      // GetLocalPort() calls so the socket is never closed (and its descriptor
+      // reused) underneath them.
+      socket_gate_.WaitIdle();
 
-    if (socket_ != INVALID_SOCKET) {
-      CLOSE_SOCKET(socket_);
-      socket_ = INVALID_SOCKET;
+      // Leave all multicast groups
+      {
+        std::lock_guard<std::mutex> lock(multicast_mutex_);
+        for (const auto &group : multicast_groups_) {
+          LeaveMulticastInternal(group);
+        }
+        multicast_groups_.clear();
+      }
+
+      if (socket_ != INVALID_SOCKET) {
+        CLOSE_SOCKET(socket_);
+        socket_ = INVALID_SOCKET;
+      }
     }
 
     wakeup_.Close();
@@ -1861,7 +2092,6 @@ class UdpSender {
    */
   bool Send(const std::string &host, uint16_t port,
             const std::vector<uint8_t> &data) {
-    if (socket_ == INVALID_SOCKET || !running_.load()) return false;
     return SendInternal(PeerAddress{host, port}, data.data(), data.size());
   }
 
@@ -1872,7 +2102,6 @@ class UdpSender {
    * @param text The string data to send.
    */
   bool Send(const std::string &host, uint16_t port, const std::string &text) {
-    if (socket_ == INVALID_SOCKET || !running_.load()) return false;
     return SendInternal(PeerAddress{host, port},
                         reinterpret_cast<const uint8_t *>(text.data()),
                         text.size());
@@ -1884,7 +2113,6 @@ class UdpSender {
    * @param data The raw byte data to send.
    */
   bool Send(const PeerAddress &peer, const std::vector<uint8_t> &data) {
-    if (socket_ == INVALID_SOCKET || !running_.load()) return false;
     return SendInternal(peer, data.data(), data.size());
   }
 
@@ -1894,7 +2122,6 @@ class UdpSender {
    * @param text The string data to send.
    */
   bool Send(const PeerAddress &peer, const std::string &text) {
-    if (socket_ == INVALID_SOCKET || !running_.load()) return false;
     return SendInternal(peer, reinterpret_cast<const uint8_t *>(text.data()),
                         text.size());
   }
@@ -1904,12 +2131,16 @@ class UdpSender {
    * @param group_address The multicast group IP address.
    */
   void JoinMulticast(const std::string &group_address) {
-    if (socket_ == INVALID_SOCKET) {
-      throw std::runtime_error("Cannot join multicast: socket not open");
+    {
+      internal::SocketUse use(socket_gate_, running_);
+      if (!use || socket_ == INVALID_SOCKET) {
+        throw std::runtime_error("Cannot join multicast: socket not open");
+      }
+      JoinMulticastInternal(group_address);
+      std::lock_guard<std::mutex> lock(multicast_mutex_);
+      multicast_groups_.insert(group_address);
     }
-    JoinMulticastInternal(group_address);
-    std::lock_guard<std::mutex> lock(multicast_mutex_);
-    multicast_groups_.insert(group_address);
+    // Log outside the socket gate so a logger may safely call Stop().
     internal::Log(LogSeverity::Info, "UdpSender",
                   "Joined multicast group " + group_address);
   }
@@ -1919,10 +2150,13 @@ class UdpSender {
    * @param group_address The multicast group IP address.
    */
   void LeaveMulticast(const std::string &group_address) {
-    if (socket_ == INVALID_SOCKET) return;
-    LeaveMulticastInternal(group_address);
-    std::lock_guard<std::mutex> lock(multicast_mutex_);
-    multicast_groups_.erase(group_address);
+    {
+      internal::SocketUse use(socket_gate_, running_);
+      if (!use || socket_ == INVALID_SOCKET) return;
+      LeaveMulticastInternal(group_address);
+      std::lock_guard<std::mutex> lock(multicast_mutex_);
+      multicast_groups_.erase(group_address);
+    }
     internal::Log(LogSeverity::Info, "UdpSender",
                   "Left multicast group " + group_address);
   }
@@ -1963,6 +2197,8 @@ class UdpSender {
     stats.packets_sent = stats_packets_sent_.load(std::memory_order_relaxed);
     stats.packets_received =
         stats_packets_received_.load(std::memory_order_relaxed);
+    stats.packets_truncated =
+        stats_packets_truncated_.load(std::memory_order_relaxed);
     return stats;
   }
 
@@ -1971,7 +2207,8 @@ class UdpSender {
    * @return The bound local port, or 0 if not bound/started.
    */
   uint16_t GetLocalPort() const {
-    if (socket_ == INVALID_SOCKET) return 0;
+    internal::SocketUse use(socket_gate_, running_);
+    if (!use || socket_ == INVALID_SOCKET) return 0;
     sockaddr_storage addr{};
     socklen_t len = sizeof(addr);
     if (getsockname(socket_, reinterpret_cast<sockaddr *>(&addr), &len) == 0) {
@@ -2026,8 +2263,8 @@ class UdpSender {
    */
   UdpProfile GetProfile() const {
     UdpProfile profile;
-    profile.socket_recv_buffer_size = static_cast<int>(recv_buf_size_);
-    profile.socket_send_buffer_size = static_cast<int>(send_buf_size_);
+    profile.socket_recv_buffer_size = internal::ClampToInt(recv_buf_size_);
+    profile.socket_send_buffer_size = internal::ClampToInt(send_buf_size_);
     profile.max_datagram_size = max_datagram_size_;
     return profile;
   }
@@ -2054,7 +2291,8 @@ class UdpSender {
 
  private:
   void PollLoop() {
-    std::vector<uint8_t> recv_buffer(max_datagram_size_);
+    internal::CallbackThreadOwner() = this;
+    std::vector<uint8_t> recv_buffer(std::max<size_t>(1, max_datagram_size_));
 
     while (running_.load()) {
       pollfd_t fds[2];
@@ -2081,21 +2319,33 @@ class UdpSender {
       if (fds[0].revents & POLLIN) {
         while (running_.load()) {
           sockaddr_storage src_addr{};
-          socklen_t src_len = sizeof(src_addr);
+          bool truncated = false;
 
           ssize_t bytes_read =
-              recvfrom(socket_, reinterpret_cast<char *>(recv_buffer.data()),
-                       static_cast<socket_buf_size_t>(recv_buffer.size()), 0,
-                       reinterpret_cast<sockaddr *>(&src_addr), &src_len);
+              internal::RecvDatagram(socket_, recv_buffer.data(),
+                                     recv_buffer.size(), &src_addr, &truncated);
 
-          if (bytes_read <= 0) {
-            if (bytes_read < 0) {
-              int err = GetLastSocketError();
-              if (err == WOULD_BLOCK_ERROR || err == INTR_ERROR) break;
-              ReportError(err, "recvfrom() failed");
-            }
+          if (bytes_read < 0) {
+            int err = GetLastSocketError();
+            if (err == WOULD_BLOCK_ERROR || err == INTR_ERROR) break;
+            ReportError(err, "recvfrom() failed");
             break;
           }
+
+          if (truncated) {
+            stats_packets_truncated_.fetch_add(1, std::memory_order_relaxed);
+            internal::Log(
+                LogSeverity::Warn, "UdpSender",
+                "Dropping datagram from " +
+                    internal::SockAddrToPeerAddress(
+                        reinterpret_cast<const sockaddr *>(&src_addr))
+                        .ToString() +
+                    " larger than max datagram size (" +
+                    std::to_string(recv_buffer.size()) + " bytes)");
+            continue;
+          }
+
+          if (bytes_read == 0) break;
 
           stats_bytes_received_.fetch_add(static_cast<uint64_t>(bytes_read),
                                           std::memory_order_relaxed);
@@ -2114,7 +2364,14 @@ class UdpSender {
             handler = data_handler_;
           }
           if (handler) {
-            handler(peer, data);
+            try {
+              handler(peer, data);
+            } catch (const std::exception &ex) {
+              ReportError(0, std::string("Exception in data handler: ") +
+                                 ex.what());
+            } catch (...) {
+              ReportError(0, "Unknown exception in data handler");
+            }
           }
         }
       }
@@ -2122,30 +2379,43 @@ class UdpSender {
   }
 
   bool SendInternal(const PeerAddress &peer, const uint8_t *data, size_t len) {
+    int family;
+    {
+      internal::SocketUse use(socket_gate_, running_);
+      if (!use || socket_ == INVALID_SOCKET) return false;
+      family = socket_family_;
+    }
+
+    // Resolve outside the socket gate so a slow DNS lookup never delays Stop(). An IPv4-only socket
+    // can only reach IPv4 destinations, so restrict resolution accordingly.
     internal::ResolvedAddress resolved;
+    std::string error;
     try {
-      resolved = resolver_cache_.Resolve(peer.ip, peer.port);
+      resolved = resolver_cache_.Resolve(
+          peer.ip, peer.port, family == AF_INET ? AF_INET : AF_UNSPEC);
     } catch (const std::exception &ex) {
-      internal::Log(LogSeverity::Error, "UdpSender",
-                    "ResolveAddress failed for " + peer.ToString() + ": " +
-                        ex.what());
-      ReportError(0, "ResolveAddress failed for " + peer.ToString() + ": " +
-                         ex.what());
-      return false;
+      error = ex.what();
     } catch (...) {
-      internal::Log(LogSeverity::Error, "UdpSender",
-                    "ResolveAddress failed for " + peer.ToString() +
-                        ": unknown error");
-      ReportError(0, "ResolveAddress failed for " + peer.ToString() +
-                         ": unknown error");
+      error = "unknown error";
+    }
+    if (!error.empty()) {
+      ReportError(0, "ResolveAddress failed for " + peer.ToString() + ": " +
+                         error);
       return false;
     }
 
-    ssize_t sent =
-        internal::PerformSendTo(socket_, socket_family_, resolved, data, len);
+    ssize_t sent;
+    int err = 0;
+    {
+      internal::SocketUse use(socket_gate_, running_);
+      if (!use || socket_ == INVALID_SOCKET) return false;
+      sent = internal::PerformSendTo(socket_, socket_family_, resolved, data,
+                                     len);
+      if (sent < 0) err = GetLastSocketError();
+    }
 
+    // Report outside the gate so an error handler may safely call Stop().
     if (sent < 0) {
-      int err = GetLastSocketError();
       ReportError(err, "sendto() failed to " + peer.ToString());
       return false;
     }
@@ -2222,7 +2492,15 @@ class UdpSender {
       handler = error_handler_;
     }
     if (handler) {
-      handler(error_code, message);
+      try {
+        handler(error_code, message);
+      } catch (const std::exception &ex) {
+        internal::Log(LogSeverity::Error, "UdpSender",
+                      std::string("Exception in error handler: ") + ex.what());
+      } catch (...) {
+        internal::Log(LogSeverity::Error, "UdpSender",
+                      "Unknown exception in error handler");
+      }
     }
   }
 
@@ -2251,6 +2529,11 @@ class UdpSender {
   ErrorHandler error_handler_;
 
   internal::AddressResolverCache resolver_cache_;
+
+  // Lets Stop() wait for Send(), JoinMulticast() or GetLocalPort() calls on
+  // other threads before closing socket_.
+  mutable internal::SocketUseGate socket_gate_;
+  std::atomic<uint64_t> stats_packets_truncated_{0};
 
   // Atomic stats counters
   std::atomic<uint64_t> stats_bytes_sent_{0};

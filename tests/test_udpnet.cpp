@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <climits>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -979,3 +981,263 @@ TEST(UdpSenderTest, ProfileMethods) {
   EXPECT_EQ(partial.max_datagram_size, 1450u);
 }
 
+
+// ============================================================================
+// Robustness Tests
+// ============================================================================
+
+TEST(UdpSenderTest, DataHandlerExceptionIsReportedNotFatal) {
+  cppudpnet::UdpListener listener(0, "127.0.0.1");
+  listener.Start();
+
+  cppudpnet::UdpSender sender;
+  sender.Bind(0);
+  std::atomic<int> calls{0};
+  std::atomic<bool> error_reported{false};
+  sender.SetDataHandler(
+      [&](const cppudpnet::PeerAddress&, const std::vector<uint8_t>&) {
+        if (calls.fetch_add(1) == 0) throw std::runtime_error("boom");
+      });
+  sender.SetErrorHandler([&](int code, const std::string& msg) {
+    if (code == 0 && msg.find("boom") != std::string::npos) {
+      error_reported = true;
+    }
+  });
+  sender.Start();
+  uint16_t sender_port = sender.GetLocalPort();
+
+  ASSERT_TRUE(listener.Send("127.0.0.1", sender_port, "first"));
+  EXPECT_TRUE(WaitFor([&]() { return error_reported.load(); },
+                      std::chrono::seconds(5)));
+
+  // The poll thread must survive the exception and keep delivering.
+  ASSERT_TRUE(listener.Send("127.0.0.1", sender_port, "second"));
+  EXPECT_TRUE(
+      WaitFor([&]() { return calls.load() >= 2; }, std::chrono::seconds(5)));
+
+  sender.Stop();
+  listener.Stop();
+}
+
+TEST(UdpSenderTest, ErrorHandlerExceptionIsContained) {
+  cppudpnet::UdpSender sender;
+  sender.SetErrorHandler(
+      [](int, const std::string&) { throw std::runtime_error("handler"); });
+  sender.Start();
+  EXPECT_NO_THROW({
+    EXPECT_FALSE(sender.Send("this.hostname.should.never.exist.invalid.domain",
+                             8080, "test"));
+  });
+  sender.Stop();
+}
+
+TEST(UdpListenerTest, OversizedDatagramIsDroppedNotTruncated) {
+  cppudpnet::UdpListener listener(0, "127.0.0.1");
+  listener.SetMaxDatagramSize(16);
+  std::mutex mtx;
+  std::vector<std::vector<uint8_t>> received;
+  listener.SetDataHandler([&](uint64_t, const cppudpnet::PeerAddress&,
+                              const std::vector<uint8_t>& data) {
+    std::lock_guard<std::mutex> lock(mtx);
+    received.push_back(data);
+  });
+  listener.Start();
+  uint16_t port = listener.GetLocalPort();
+
+  cppudpnet::UdpSender sender;
+  sender.Start();
+  ASSERT_TRUE(sender.Send("127.0.0.1", port, std::string(100, 'x')));
+  ASSERT_TRUE(sender.Send("127.0.0.1", port, std::string(16, 'y')));
+
+  ASSERT_TRUE(WaitFor(
+      [&]() {
+        std::lock_guard<std::mutex> lock(mtx);
+        return !received.empty();
+      },
+      std::chrono::seconds(5)));
+  EXPECT_TRUE(WaitFor([&]() { return listener.GetStats().packets_truncated == 1; },
+                      std::chrono::seconds(5)));
+
+  {
+    std::lock_guard<std::mutex> lock(mtx);
+    ASSERT_EQ(received.size(), 1u);
+    EXPECT_EQ(std::string(received[0].begin(), received[0].end()),
+              std::string(16, 'y'));
+  }
+  auto stats = listener.GetStats();
+  EXPECT_EQ(stats.packets_received, 1u);
+  EXPECT_EQ(stats.packets_truncated, 1u);
+
+  sender.Stop();
+  listener.Stop();
+}
+
+TEST(UdpSenderTest, OversizedDatagramIsDroppedNotTruncated) {
+  cppudpnet::UdpListener listener(0, "127.0.0.1");
+  listener.Start();
+
+  cppudpnet::UdpSender sender;
+  sender.Bind(0);
+  sender.SetMaxDatagramSize(16);
+  std::atomic<int> calls{0};
+  std::atomic<size_t> last_size{0};
+  sender.SetDataHandler(
+      [&](const cppudpnet::PeerAddress&, const std::vector<uint8_t>& data) {
+        last_size = data.size();
+        calls++;
+      });
+  sender.Start();
+  uint16_t sender_port = sender.GetLocalPort();
+
+  ASSERT_TRUE(listener.Send("127.0.0.1", sender_port, std::string(100, 'x')));
+  ASSERT_TRUE(listener.Send("127.0.0.1", sender_port, std::string(8, 'y')));
+
+  ASSERT_TRUE(
+      WaitFor([&]() { return calls.load() >= 1; }, std::chrono::seconds(5)));
+  EXPECT_TRUE(WaitFor([&]() { return sender.GetStats().packets_truncated == 1; },
+                      std::chrono::seconds(5)));
+  EXPECT_EQ(calls.load(), 1);
+  EXPECT_EQ(last_size.load(), 8u);
+
+  sender.Stop();
+  listener.Stop();
+}
+
+TEST(ResolveAddressTest, FamilyRestriction) {
+  auto v4 = cppudpnet::internal::ResolveAddress("localhost", 1234, AF_INET);
+  EXPECT_EQ(v4.family, AF_INET);
+
+  cppudpnet::internal::AddressResolverCache cache;
+  auto a = cache.Resolve("localhost", 1234, AF_INET);
+  auto b = cache.Resolve("localhost", 1234, AF_UNSPEC);
+  EXPECT_EQ(a.family, AF_INET);
+  // Different families are cached separately.
+  EXPECT_EQ(cache.Size(), 2u);
+  (void)b;
+}
+
+TEST(UdpListenerTest, IPv4SocketSendsToHostnameViaIPv4) {
+  // An explicit IPv4 bind gives an AF_INET socket; "localhost" may resolve to
+  // ::1 first, which an IPv4 socket cannot reach.
+  cppudpnet::UdpListener receiver(0, "127.0.0.1");
+  std::atomic<bool> received{false};
+  receiver.SetDataHandler(
+      [&](uint64_t, const cppudpnet::PeerAddress&, const std::vector<uint8_t>&) {
+        received = true;
+      });
+  receiver.Start();
+
+  cppudpnet::UdpListener sender(0, "127.0.0.1");
+  sender.Start();
+  EXPECT_TRUE(sender.Send("localhost", receiver.GetLocalPort(), "hi"));
+  EXPECT_TRUE(
+      WaitFor([&]() { return received.load(); }, std::chrono::seconds(5)));
+
+  sender.Stop();
+  receiver.Stop();
+}
+
+TEST(UdpListenerTest, StopFromHandlerThrowsLogicError) {
+  cppudpnet::UdpListener listener(0, "127.0.0.1");
+  std::atomic<bool> got_logic_error{false};
+  listener.SetDataHandler([&](uint64_t, const cppudpnet::PeerAddress&,
+                              const std::vector<uint8_t>&) {
+    try {
+      listener.Stop();
+    } catch (const std::logic_error&) {
+      got_logic_error = true;
+    }
+  });
+  listener.Start();
+
+  cppudpnet::UdpSender sender;
+  sender.Start();
+  sender.Send("127.0.0.1", listener.GetLocalPort(), "stop");
+  EXPECT_TRUE(WaitFor([&]() { return got_logic_error.load(); },
+                      std::chrono::seconds(5)));
+
+  sender.Stop();
+  listener.Stop();  // Still stoppable from the owning thread.
+}
+
+TEST(UdpSenderTest, StopFromHandlerThrowsLogicError) {
+  cppudpnet::UdpListener listener(0, "127.0.0.1");
+  listener.Start();
+
+  cppudpnet::UdpSender sender;
+  sender.Bind(0);
+  std::atomic<bool> got_logic_error{false};
+  sender.SetDataHandler(
+      [&](const cppudpnet::PeerAddress&, const std::vector<uint8_t>&) {
+        try {
+          sender.Stop();
+        } catch (const std::logic_error&) {
+          got_logic_error = true;
+        }
+      });
+  sender.Start();
+  listener.Send("127.0.0.1", sender.GetLocalPort(), "stop");
+  EXPECT_TRUE(WaitFor([&]() { return got_logic_error.load(); },
+                      std::chrono::seconds(5)));
+
+  sender.Stop();
+  listener.Stop();
+}
+
+TEST(ConcurrencyTest, SendRacingStopIsSafe) {
+  for (int iter = 0; iter < 20; ++iter) {
+    cppudpnet::UdpListener receiver(0, "127.0.0.1");
+    receiver.Start();
+    uint16_t port = receiver.GetLocalPort();
+
+    cppudpnet::UdpSender sender;
+    sender.Start();
+
+    std::atomic<bool> go{true};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+      threads.emplace_back([&]() {
+        while (go.load()) {
+          sender.Send("127.0.0.1", port, "x");
+          (void)sender.GetLocalPort();
+        }
+      });
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    sender.Stop();
+    EXPECT_FALSE(sender.Send("127.0.0.1", port, "after stop"));
+    go = false;
+    for (auto& th : threads) th.join();
+    receiver.Stop();
+  }
+}
+
+TEST(UdpListenerTest, BufferSizesClampToIntRange) {
+  cppudpnet::UdpListener listener(0);
+  listener.SetRecvBufferSize(static_cast<size_t>(INT_MAX) + 10);
+  listener.SetSendBufferSize(static_cast<size_t>(-1));
+  auto profile = listener.GetProfile();
+  EXPECT_EQ(profile.socket_recv_buffer_size, INT_MAX);
+  EXPECT_EQ(profile.socket_send_buffer_size, INT_MAX);
+}
+
+TEST(UdpListenerTest, ZeroMaxDatagramSizeCountsTruncated) {
+  cppudpnet::UdpListener listener(0, "127.0.0.1");
+  listener.SetMaxDatagramSize(0);
+  std::atomic<int> calls{0};
+  listener.SetDataHandler(
+      [&](uint64_t, const cppudpnet::PeerAddress&, const std::vector<uint8_t>&) {
+        calls++;
+      });
+  listener.Start();
+
+  cppudpnet::UdpSender sender;
+  sender.Start();
+  ASSERT_TRUE(sender.Send("127.0.0.1", listener.GetLocalPort(), "abc"));
+  EXPECT_TRUE(WaitFor([&]() { return listener.GetStats().packets_truncated == 1; },
+                      std::chrono::seconds(5)));
+  EXPECT_EQ(calls.load(), 0);
+
+  sender.Stop();
+  listener.Stop();
+}
